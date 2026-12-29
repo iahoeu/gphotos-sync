@@ -87,6 +87,8 @@ public class AppConfig
         }
     }
     public static string WebViewProfileFolder => Path.Combine(AppDataFolder, "WebViewProfile");
+    public static string EdgeProfileFolder => Path.Combine(AppDataFolder, "EdgeProfile");
+    public static string TempDownloadsFolder => Path.Combine(AppDataFolder, "DownloadsTemp");
     public static string DatabaseFilePath => Path.Combine(AppDataFolder, "sync_history.db");
     public static string LogFilePath => Path.Combine(AppDataFolder, "sync.log");
 

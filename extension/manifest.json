@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Google Photos Sync Bridge",
+  "version": "1.0.22",
+  "description": "Propojuje běžný prohlížeč (Chrome, Edge, Brave) s aplikací Google Photos Sync bez použití ladicího portu (CDP).",
+  "permissions": [
+    "tabs",
+    "cookies",
+    "downloads",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://photos.google.com/*",
+    "https://accounts.google.com/*",
+    "https://www.google.com/photos/*",
+    "https://*.googleusercontent.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://photos.google.com/*",
+        "https://accounts.google.com/*",
+        "https://www.google.com/photos/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Google Photos Sync Bridge"
+  }
+}

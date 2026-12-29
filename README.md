@@ -3,12 +3,17 @@
 Automatická synchronizace fotek a videí z **Google Photos** do složky ve Windows s podporou **obousměrného mazání** (přesunutí/smazání fotky na PC ji přesune do koše i v Google Photos) a automatickými aktualizacemi z GitHub Releases (<https://github.com/iahoeu/gphotos-sync>).
 
 ## Instalace
-Stáhněte nejnovější instalátor `GPhotosSync_Setup.exe` z <https://github.com/iahoeu/gphotos-sync/releases/latest> a spusťte ho.
+1. Stáhněte nejnovější instalátor `GPhotosSync_Setup.exe` z <https://github.com/iahoeu/gphotos-sync/releases/latest> a spusťte ho.
+2. Ve svém výchozím prohlížeči (**Chrome**, **Edge**, **Brave**…) otevřete správu rozšíření (`chrome://extensions`, `edge://extensions` nebo `brave://extensions`).
+3. Zapněte **Režim pro vývojáře**, klikněte na **Načíst rozbalené** a vyberte složku:
+   `%LocalAppData%\Programs\GPhotosSync\extension`
+   (rozšíření je také přímo ve složce [`extension/`](extension/) v tomto repozitáři).
+4. Kliknutím na ikonu rozšíření *Google Photos Sync Bridge* můžete kdykoli ověřit, že svítí stav **„Připojeno k aplikaci“**.
 
 ## Hlavní funkce
 1. **Automatický běh na pozadí (System Tray):** Spouští se po startu Windows a tiše kontroluje nové fotky a videa v Google Photos.
    - **Barva ikony u hodin:** zelená = vše v pořádku, modrá = aplikace čeká na vaše rozhodnutí (hromadné mazání, potvrzení účtu, přihlášení), červená = chyba (podrobnosti v menu ikony a v protokolu).
-2. **Originální kvalita a zachování EXIF metadat:** Stahuje původní soubory přes nativní jádro Microsoft Edge WebView2 a nastavuje souborům ve Windows reálné datum vyfocení podle EXIF.
+2. **Propojení s běžným prohlížečem (bez WebView2 a bez CDP):** Aplikace neotevírá žádný skrytý prohlížeč ani ladicí port (`--remote-debugging-port`). Místo toho komunikuje s rozšířením *Google Photos Sync Bridge* ve vašem výchozím prohlížeči přes lokální WebSocket (`ws://127.0.0.1:47821/ws`) a při vypršení relace otevře přihlášení přímo ve výchozím prohlížeči. Originální soubory stahuje přes běžnou funkci stahování prohlížeče a nastavuje souborům ve Windows reálné datum vyfocení podle EXIF.
 3. **Jedna přehledná složka (jako OneDrive):** Všechny nové fotky a videa padají do jedné zvolené složky.
 4. **Obousměrná synchronizace (Mazání / Přesunutí / Podsložky):**
    - **Zkopírování fotky (`Ctrl+C` -> `Ctrl+V`):** Fotka zůstává ve složce i v Google Photos.

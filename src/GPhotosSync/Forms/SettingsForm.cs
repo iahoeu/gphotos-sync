@@ -139,23 +139,26 @@ public class SettingsForm : Form
         {
             // Přihlašovací okno sdílí profil prohlížeče se synchronizací -> nejdřív ji zastavit
             await _syncEngine.StopAndWaitForIdleAsync();
+            if (IsDisposed || Disposing) return;
             try
             {
-            using var loginForm = new GoogleLoginForm(_syncEngine.PhotosEngine);
-            loginForm.ShowDialog(this);
-            if (loginForm.LoginSucceeded)
-            {
-                _config.ExpectedGoogleAccountEmail = string.Empty;
-                var check = await _syncEngine.PhotosEngine.CheckLoginAndAccountAsync();
-                if (!string.IsNullOrWhiteSpace(check.DetectedEmail))
+                using var loginForm = new GoogleLoginForm(_syncEngine.PhotosEngine);
+                loginForm.ShowDialog(IsDisposed || Disposing || !IsHandleCreated ? null : this);
+                if (loginForm.LoginSucceeded)
                 {
-                    _syncEngine.ConfirmGoogleAccountEmailManually(check.DetectedEmail);
+                    _config.ExpectedGoogleAccountEmail = string.Empty;
+                    var check = await _syncEngine.PhotosEngine.CheckLoginAndAccountAsync();
+                    if (!check.IsLoggedIn) return;
+                    if (!string.IsNullOrWhiteSpace(check.DetectedEmail))
+                    {
+                        _syncEngine.ConfirmGoogleAccountEmailManually(check.DetectedEmail);
+                    }
+                    else
+                    {
+                        IWin32Window? owner = (IsDisposed || Disposing || !IsHandleCreated) ? null : this;
+                        PromptManualGoogleAccountConfirmation(owner, _config, _syncEngine, _syncEngine.PhotosEngine);
+                    }
                 }
-                else
-                {
-                    PromptManualGoogleAccountConfirmation(this, _config, _syncEngine, _syncEngine.PhotosEngine);
-                }
-            }
             }
             finally
             {

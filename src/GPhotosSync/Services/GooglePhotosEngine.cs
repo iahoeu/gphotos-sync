@@ -1,10 +1,9 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using GPhotosSync.Data;
-using Microsoft.Web.WebView2.Core;
-using Microsoft.Web.WebView2.WinForms;
 
 namespace GPhotosSync.Services;
 
@@ -25,13 +24,15 @@ public class DiscoveredMediaItem
 
 /// <summary>
 /// Výsledek pokusu o přesun do koše. NotAttempted = na koš se vůbec nekliklo (lze bezpečně opakovat);
+/// NoTrashButton = detail fotky je načtený, ale Google Photos nenabízí tlačítko koše;
 /// Unconfirmed = kliknuto, ale výsledek nejde ověřit (NEOPAKOVAT – mohlo by to znovu smazat fotku obnovenou z koše).
 /// </summary>
 public enum TrashOutcome
 {
     Trashed,
     NotAttempted,
-    Unconfirmed
+    Unconfirmed,
+    NoTrashButton
 }
 
 public enum TimelineScanDecision
@@ -146,87 +147,22 @@ public class DownloadResult
 }
 
 /// <summary>
-/// Speciální neaktivní okno umístěné mimo obrazovku, které ale zůstává pro systém Windows
-/// a Chromium (WebView2) "viditelné" (Visible = true, Opacity = 1.0), aby Google Photos
-/// nezastavovalo vykreslování virtuální mřížky fotek (IntersectionObserver / requestAnimationFrame).
+/// Skrytý WinForms host používaný pouze jako ISynchronizeInvoke pro bezpečné doručování událostí
+/// FileSystemWatcher a časovačů na UI vlákno (bez okna a bez WebView2).
 /// </summary>
-internal sealed class OffScreenBrowserForm : Form
+internal sealed class UiSyncHostForm : Form
 {
-    private bool _isUserVisible;
-
-    public OffScreenBrowserForm()
+    public UiSyncHostForm()
     {
-        Text = "Google Photos Sync – Prohlížeč na pozadí";
-        Icon = GPhotosSync.Forms.IconGenerator.AppIcon;
-        Width = 1280;
-        Height = 900;
         ShowInTaskbar = false;
         FormBorderStyle = FormBorderStyle.None;
+        Size = new Size(1, 1);
         StartPosition = FormStartPosition.Manual;
         Location = new Point(-32000, -32000);
-        Opacity = 1.0; // MUST be 1.0 so Chromium does not treat the window as transparent/occluded
+        Opacity = 0;
     }
 
-    protected override bool ShowWithoutActivation => !_isUserVisible;
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var cp = base.CreateParams;
-            if (!_isUserVisible)
-            {
-                const int WS_EX_TOOLWINDOW = 0x00000080;
-                const int WS_EX_NOACTIVATE = 0x08000000;
-                cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            }
-            return cp;
-        }
-    }
-
-    public void MoveOffScreen()
-    {
-        _isUserVisible = false;
-        ShowInTaskbar = false;
-        FormBorderStyle = FormBorderStyle.None;
-        Location = new Point(-32000, -32000);
-        Width = 1280;
-        Height = 900;
-        if (!Visible)
-        {
-            Show();
-        }
-    }
-
-    public void ShowOnScreenForDiagnostics()
-    {
-        _isUserVisible = true;
-        FormBorderStyle = FormBorderStyle.Sizable;
-        ShowInTaskbar = true;
-        Width = 1150;
-        Height = 800;
-        Location = new Point(
-            Math.Max(40, (Screen.PrimaryScreen?.WorkingArea.Width ?? 1400) / 2 - 575),
-            Math.Max(40, (Screen.PrimaryScreen?.WorkingArea.Height ?? 900) / 2 - 400));
-        if (!Visible)
-        {
-            Show();
-        }
-        BringToFront();
-        Activate();
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        if (e.CloseReason == CloseReason.UserClosing && _isUserVisible)
-        {
-            // Don't destroy the background browser when user closes the diagnostic window; move it back off-screen
-            e.Cancel = true;
-            MoveOffScreen();
-            return;
-        }
-        base.OnFormClosing(e);
-    }
+    protected override bool ShowWithoutActivation => true;
 }
 
 public class GooglePhotosEngine : IDisposable
@@ -235,11 +171,9 @@ public class GooglePhotosEngine : IDisposable
     public const string SilentServiceLoginUrl = "https://accounts.google.com/ServiceLogin?service=lh2&passive=true&continue=https%3A%2F%2Fphotos.google.com%2F";
     private static readonly TimeSpan SilentKeepAliveInterval = TimeSpan.FromHours(6);
 
-    private readonly OffScreenBrowserForm _hostForm;
-    private readonly WebView2 _webView;
-    private CoreWebView2Environment? _env;
+    private readonly UiSyncHostForm _hostForm;
+    private readonly ExtensionBridgeBrowser _browser;
     private readonly SemaphoreSlim _operationLock = new(1, 1);
-    private bool _isInitialized;
     private bool _isKnownLoggedIn;
     private string? _lastVerifiedEmail;
     private string? _manuallyConfirmedSessionEmail;
@@ -323,121 +257,52 @@ public class GooglePhotosEngine : IDisposable
 
     public GooglePhotosEngine()
     {
-        _hostForm = new OffScreenBrowserForm();
-        _webView = new WebView2
-        {
-            Dock = DockStyle.Fill
-        };
-        _hostForm.Controls.Add(_webView);
-
-        // Force handle creation and keep form visible off-screen so WebView2 never suspends rendering
+        _hostForm = new UiSyncHostForm();
         var _ = _hostForm.Handle;
-        _hostForm.MoveOffScreen();
+        _browser = new ExtensionBridgeBrowser(AppConfig.TempDownloadsFolder);
+        _browser.StartServer();
     }
 
     public void ShowDiagnosticBrowserWindow()
     {
-        // V zobrazeném prohlížeči lze přepnout účet -> dřívější ruční potvrzení e-mailu už neplatí
         _manuallyConfirmedSessionEmail = null;
         Interlocked.Increment(ref _accountSessionVersion);
-        _hostForm.ShowOnScreenForDiagnostics();
+        try
+        {
+            ExtensionBridgeBrowser.OpenDefaultBrowser(PhotosHomeUrl);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Nelze otevřít výchozí prohlížeč: {ex.Message}");
+        }
     }
+
+    /// <summary>
+    /// Čistě ukončí Edge běžící na pozadí, aby se uvolnil zámek profilu pro normální přihlašovací okno Edge.
+    /// </summary>
+    public async Task PrepareForInteractiveLoginAsync()
+    {
+        await _operationLock.WaitAsync();
+        try
+        {
+            await _browser.ShutdownAsync();
+        }
+        finally
+        {
+            _operationLock.Release();
+        }
+    }
+
+    public void OpenDefaultBrowserForLogin(string loginUrl)
+    {
+        ExtensionBridgeBrowser.OpenDefaultBrowser(loginUrl);
+    }
+
+    public bool IsExtensionConnected => _browser.IsConnected;
 
     public async Task EnsureInitializedAsync()
     {
-        if (_isInitialized && _webView.CoreWebView2 != null)
-            return;
-
-        Directory.CreateDirectory(AppConfig.WebViewProfileFolder);
-
-        // Critical Chromium flags so WebView2 renders virtualized grids (Google Photos) even when off-screen or in a VM
-        var options = new CoreWebView2EnvironmentOptions(
-            "--disable-background-timer-throttling " +
-            "--disable-backgrounding-occluded-windows " +
-            "--disable-renderer-backgrounding " +
-            "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling");
-
-        _env = await CoreWebView2Environment.CreateAsync(
-            browserExecutableFolder: null,
-            userDataFolder: AppConfig.WebViewProfileFolder,
-            options: options);
-
-        if (!_hostForm.Visible)
-        {
-            _hostForm.MoveOffScreen();
-        }
-
-        await _webView.EnsureCoreWebView2Async(_env);
-        _webView.CoreWebView2!.Settings.IsStatusBarEnabled = false;
-        _webView.CoreWebView2.Settings.AreDefaultScriptDialogsEnabled = false;
-        _webView.CoreWebView2.IsMuted = true;
-        await HideWebView2BrandAsync(_webView.CoreWebView2);
-
-        // Force document.visibilityState to always report 'visible' so Google Photos lazy loader stays active
-        await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(@"
-            try {
-                Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
-                Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
-                Object.defineProperty(document, 'webkitVisibilityState', { get: () => 'visible', configurable: true });
-                Object.defineProperty(document, 'webkitHidden', { get: () => false, configurable: true });
-            } catch (e) {}
-        ");
-
-        _isInitialized = true;
-    }
-
-    private const string WebView2Brand = "Microsoft Edge WebView2";
-    private static readonly Regex WebView2BrandRegex = new(@",\s*""Microsoft Edge WebView2"";v=""[^""]*""", RegexOptions.Compiled);
-
-    /// <summary>
-    /// Pokus: Google podle všeho ukončuje přihlášení ve WebView2 zhruba po 7 dnech. WebView2 se od běžného Edge
-    /// liší jen značkou "Microsoft Edge WebView2" v Client Hints (hlavičky Sec-CH-UA*, navigator.userAgentData);
-    /// User-Agent je shodný s Edge. Značku proto odstraníme, aby se prohlížeč hlásil jako obyčejný Edge.
-    /// </summary>
-    public static async Task HideWebView2BrandAsync(CoreWebView2 core)
-    {
-        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
-        core.WebResourceRequested += (_, e) =>
-        {
-            var headers = e.Request.Headers;
-            foreach (var name in new[] { "Sec-CH-UA", "Sec-CH-UA-Full-Version-List" })
-            {
-                if (headers.Contains(name))
-                {
-                    var value = headers.GetHeader(name);
-                    var stripped = StripWebView2Brand(value);
-                    if (stripped != value) headers.SetHeader(name, stripped);
-                }
-            }
-        };
-
-        await core.AddScriptToExecuteOnDocumentCreatedAsync($@"
-            try {{
-                const uad = navigator.userAgentData;
-                if (uad) {{
-                    const strip = list => list.filter(b => b.brand !== '{WebView2Brand}');
-                    const proto = Object.getPrototypeOf(uad);
-                    const brands = strip(uad.brands);
-                    Object.defineProperty(proto, 'brands', {{ get: () => brands, configurable: true }});
-                    const getHighEntropyValues = proto.getHighEntropyValues;
-                    proto.getHighEntropyValues = function (hints) {{
-                        return getHighEntropyValues.call(this, hints).then(r => {{
-                            if (r.brands) r.brands = strip(r.brands);
-                            if (r.fullVersionList) r.fullVersionList = strip(r.fullVersionList);
-                            return r;
-                        }});
-                    }};
-                }}
-            }} catch (e) {{}}
-        ");
-    }
-
-    public static string StripWebView2Brand(string headerValue) => WebView2BrandRegex.Replace(headerValue, "");
-
-    public async Task<CoreWebView2Environment> GetSharedEnvironmentAsync()
-    {
-        await EnsureInitializedAsync();
-        return _env!;
+        await _browser.EnsureConnectedAsync();
     }
 
     public async Task<bool> CheckLoggedInAsync(string? expectedEmail = null)
@@ -470,7 +335,7 @@ public class GooglePhotosEngine : IDisposable
                 _lastSilentKeepAliveUtc = DateTime.UtcNow;
             }
 
-            var currentUrl = _webView.CoreWebView2.Source ?? "";
+            var currentUrl = _browser.CurrentUrl;
             if (!currentUrl.StartsWith(PhotosHomeUrl, StringComparison.OrdinalIgnoreCase) || IsLoginOrMarketingUrl(currentUrl))
             {
                 bool navOk = await NavigateAndWaitForDomAsync(PhotosHomeUrl, 12000);
@@ -540,7 +405,7 @@ public class GooglePhotosEngine : IDisposable
                 var reason = refreshed
                     ? "tichá obnova doběhla, ale stránka Google Photos se stále hlásí jako nepřihlášená"
                     : _lastSilentRefreshFailure;
-                Logger.Warn($"Diagnostika odhlášení: tichá obnova relace neuspěla ({reason}); URL: {StripUrlQuery(_webView.CoreWebView2.Source)}; cookies: {await GetAuthCookieSummaryAsync()}");
+                Logger.Warn($"Diagnostika odhlášení: tichá obnova relace neuspěla ({reason}); URL: {StripUrlQuery(_browser.CurrentUrl)}; cookies: {await GetAuthCookieSummaryAsync()}");
             }
 
             _isKnownLoggedIn = false;
@@ -586,14 +451,9 @@ public class GooglePhotosEngine : IDisposable
     {
         try
         {
-            var all = new List<(string Name, string Domain, DateTime Expires, bool IsSession)>();
-            foreach (var uri in new[] { "https://accounts.google.com/", PhotosHomeUrl })
-            {
-                foreach (var c in await _webView.CoreWebView2.CookieManager.GetCookiesAsync(uri))
-                {
-                    all.Add((c.Name, c.Domain, c.Expires, c.IsSession));
-                }
-            }
+            var all = (await _browser.GetCookiesAsync("https://accounts.google.com/", PhotosHomeUrl))
+                .Select(c => (c.Name, c.Domain, c.Expires, c.IsSession))
+                .ToList();
             return FormatCookieExpirySummary(all);
         }
         catch (Exception ex)
@@ -631,7 +491,7 @@ public class GooglePhotosEngine : IDisposable
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             await Task.Delay(700);
-            var url = _webView.CoreWebView2.Source ?? "";
+            var url = _browser.CurrentUrl;
 
             if (IsLoginOrMarketingUrl(url))
             {
@@ -729,89 +589,13 @@ public class GooglePhotosEngine : IDisposable
 
     private async Task<(bool IsLoggedIn, bool HasExplicitSignInBtn, string Email)> EvaluatePhotosDomLoginStateAsync()
     {
-        const string checkJs = @"
-            (() => {
-                const hasPhotos = document.querySelectorAll('a[href*=""/photo/""], a[href*=""photo/""]').length > 0;
-                const hasAppShell = document.querySelector('c-wiz') !== null &&
-                                    (document.querySelector('input[aria-label]') !== null ||
-                                     document.querySelector('a[aria-label*=""Google""]') !== null ||
-                                     document.querySelector('button[aria-label*=""Google""]') !== null ||
-                                     document.querySelector('img[src*=""googleusercontent""]') !== null ||
-                                     document.querySelector('[role=""main""]') !== null);
-                const hasSignInBtn = Array.from(document.querySelectorAll('a, button'))
-                    .some(el => /^(Přihlásit se|Sign in|Přejít do Fotek Google|Go to Google Photos)$/i.test((el.innerText || '').trim()));
-                if (hasSignInBtn && !hasPhotos) {
-                    return JSON.stringify({ loggedIn: false, hasSignInBtn: true, email: '' });
-                }
-
-                let email = '';
-                const emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
-                const accountEls = Array.from(document.querySelectorAll('a[aria-label*=""@""], button[aria-label*=""@""], div[aria-label*=""@""], [data-email]'));
-                for (const el of accountEls) {
-                    const dataEmail = el.getAttribute('data-email') || '';
-                    if (emailRegex.test(dataEmail)) {
-                        email = dataEmail.match(emailRegex)[1];
-                        break;
-                    }
-                    const aria = el.getAttribute('aria-label') || '';
-                    const m = aria.match(emailRegex);
-                    if (m) {
-                        email = m[1];
-                        break;
-                    }
-                }
-
-                if (!email && window.WIZ_global_data && typeof window.WIZ_global_data === 'object') {
-                    const wizEmail = window.WIZ_global_data.oPEP7c;
-                    if (typeof wizEmail === 'string' && emailRegex.test(wizEmail)) {
-                        email = wizEmail.match(emailRegex)[1];
-                    } else {
-                        for (const val of Object.values(window.WIZ_global_data)) {
-                            if (typeof val === 'string' && val.length <= 120 && emailRegex.test(val)) {
-                                const m = val.match(emailRegex);
-                                if (m && !m[1].endsWith('.gserviceaccount.com')) {
-                                    email = m[1];
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!email) {
-                    const scripts = Array.from(document.querySelectorAll('script'));
-                    for (const s of scripts) {
-                        const txt = s.textContent || '';
-                        if (txt.includes('WIZ_global_data') || txt.includes('AF_initDataCallback')) {
-                            const m = txt.match(/""([a-zA-Z0-9._%+-]+@(?:gmail\.com|googlemail\.com|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}))""/);
-                            if (m) {
-                                email = m[1];
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                return JSON.stringify({
-                    loggedIn: !!(hasPhotos || hasAppShell),
-                    hasSignInBtn: hasSignInBtn,
-                    email: email || ''
-                });
-            })();
-        ";
-
-        var rawJson = await _webView.CoreWebView2.ExecuteScriptAsync(checkJs);
-        if (!string.IsNullOrWhiteSpace(rawJson) && rawJson != "null")
+        var el = await _browser.CallActionAsync("probeLogin");
+        if (el.ValueKind == JsonValueKind.Object)
         {
-            var innerJson = JsonSerializer.Deserialize<string>(rawJson);
-            if (!string.IsNullOrWhiteSpace(innerJson))
-            {
-                using var doc = JsonDocument.Parse(innerJson);
-                bool isLogged = doc.RootElement.GetProperty("loggedIn").GetBoolean();
-                bool hasSignInBtn = doc.RootElement.TryGetProperty("hasSignInBtn", out var sb) && sb.GetBoolean();
-                string email = doc.RootElement.TryGetProperty("email", out var em) ? (em.GetString() ?? "").Trim() : "";
-                return (isLogged, hasSignInBtn, email);
-            }
+            bool isLogged = el.TryGetProperty("loggedIn", out var lp) && lp.GetBoolean();
+            bool hasSignInBtn = el.TryGetProperty("hasSignInBtn", out var sb) && sb.GetBoolean();
+            string email = el.TryGetProperty("email", out var em) ? (em.GetString() ?? "").Trim() : "";
+            return (isLogged, hasSignInBtn, email);
         }
 
         return (false, false, string.Empty);
@@ -837,7 +621,7 @@ public class GooglePhotosEngine : IDisposable
                 ct.ThrowIfCancellationRequested();
                 await Task.Delay(750, ct);
 
-                var url = _webView.CoreWebView2.Source ?? "";
+                var url = _browser.CurrentUrl;
                 if (url.StartsWith(PhotosHomeUrl, StringComparison.OrdinalIgnoreCase) && !IsLoginOrMarketingUrl(url))
                 {
                     return true;
@@ -845,42 +629,10 @@ public class GooglePhotosEngine : IDisposable
 
                 if (IsGoogleAccountAuthRedirectUrl(url))
                 {
-                    var safeExpectedJson = JsonSerializer.Serialize(normalizedExpected);
-                    var chooserScript = $@"
-                        (() => {{
-                            const hasPasswordInput = Array.from(document.querySelectorAll('input[type=""password""]'))
-                                .some(el => el.offsetParent !== null && el.getBoundingClientRect().width > 0);
-                            if (hasPasswordInput) {{
-                                return JSON.stringify({{ state: 'REQUIRES_PASSWORD', email: '' }});
-                            }}
-
-                            const tiles = Array.from(document.querySelectorAll('[data-identifier], [data-email]'))
-                                .filter(el => el.offsetParent !== null && el.getBoundingClientRect().width > 0);
-                            if (tiles.length === 0) {{
-                                const hasEmailInput = Array.from(document.querySelectorAll('input[type=""email""], input[name=""identifier""]'))
-                                    .some(el => el.offsetParent !== null && el.getBoundingClientRect().width > 0);
-                                return JSON.stringify({{ state: hasEmailInput ? 'REQUIRES_IDENTIFIER' : 'REDIRECTING', email: '' }});
-                            }}
-
-                            const list = tiles.map(el => ({{
-                                email: (el.getAttribute('data-identifier') || el.getAttribute('data-email') || '').trim(),
-                                text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(),
-                                el: el
-                            }})).filter(x => x.email.includes('@'));
-
-                            return JSON.stringify({{
-                                state: 'ACCOUNT_CHOOSER',
-                                accounts: list.map(x => ({{ email: x.email, text: x.text }}))
-                            }});
-                        }})();
-                    ";
-
-                    var raw = await _webView.CoreWebView2.ExecuteScriptAsync(chooserScript);
-                    var inner = JsonSerializer.Deserialize<string>(raw ?? "\"\"");
-                    if (!string.IsNullOrWhiteSpace(inner))
+                    var chooserEl = await _browser.CallActionAsync("chooserDetect");
+                    if (chooserEl.ValueKind == JsonValueKind.Object)
                     {
-                        using var doc = JsonDocument.Parse(inner);
-                        var state = doc.RootElement.GetProperty("state").GetString() ?? "";
+                        var state = chooserEl.TryGetProperty("state", out var sp) ? sp.GetString() ?? "" : "";
                         if (state is "REQUIRES_PASSWORD" or "REQUIRES_IDENTIFIER")
                         {
                             Logger.Debug($"Tichá obnova relace vyžaduje ruční přihlášení uživatele ({state}).");
@@ -890,7 +642,7 @@ public class GooglePhotosEngine : IDisposable
 
                         if (!accountTileClicked &&
                             state == "ACCOUNT_CHOOSER" &&
-                            doc.RootElement.TryGetProperty("accounts", out var accountsElem) &&
+                            chooserEl.TryGetProperty("accounts", out var accountsElem) &&
                             accountsElem.ValueKind == JsonValueKind.Array)
                         {
                             var candidates = new List<(string Email, string Text)>();
@@ -908,22 +660,7 @@ public class GooglePhotosEngine : IDisposable
                             if (!string.IsNullOrWhiteSpace(targetEmail))
                             {
                                 accountTileClicked = true;
-                                var safeTargetJson = JsonSerializer.Serialize(targetEmail);
-                                await _webView.CoreWebView2.ExecuteScriptAsync($@"
-                                    (() => {{
-                                        const target = {safeTargetJson}.toLowerCase();
-                                        const tiles = Array.from(document.querySelectorAll('[data-identifier], [data-email]'));
-                                        for (const el of tiles) {{
-                                            const em = (el.getAttribute('data-identifier') || el.getAttribute('data-email') || '').trim().toLowerCase();
-                                            if (em === target) {{
-                                                const clickable = el.querySelector('[role=""link""], [role=""button""], div[tabindex]') || el;
-                                                clickable.click();
-                                                return true;
-                                            }}
-                                        }}
-                                        return false;
-                                    }})();
-                                ");
+                                await _browser.CallActionAsync("chooserClick", new { email = targetEmail });
                                 Logger.Debug($"V rozcestníku účtů Google automaticky vybrán přihlášený účet '{targetEmail}'.");
                             }
                             else
@@ -945,7 +682,7 @@ public class GooglePhotosEngine : IDisposable
                 }
             }
 
-            var finalUrl = _webView.CoreWebView2.Source ?? "";
+            var finalUrl = _browser.CurrentUrl;
             if (!finalUrl.StartsWith(PhotosHomeUrl, StringComparison.OrdinalIgnoreCase) || IsLoginOrMarketingUrl(finalUrl))
             {
                 bool navBackOk = await NavigateAndWaitForDomAsync(PhotosHomeUrl, 12000);
@@ -954,7 +691,7 @@ public class GooglePhotosEngine : IDisposable
                     _lastSilentRefreshFailure = "návrat na Google Photos selhal (navigace)";
                     return false;
                 }
-                finalUrl = _webView.CoreWebView2.Source ?? "";
+                finalUrl = _browser.CurrentUrl;
             }
 
             _lastSilentRefreshFailure = $"přesměrování skončilo na {StripUrlQuery(finalUrl)}";
@@ -1068,13 +805,13 @@ public class GooglePhotosEngine : IDisposable
                 };
             }
 
-            var currentUrl = _webView.CoreWebView2.Source ?? "";
+            var currentUrl = _browser.CurrentUrl;
             if (IsLoginOrMarketingUrl(currentUrl))
             {
                 if (await TrySilentSessionRefreshCoreAsync(_lastVerifiedEmail, ct))
                 {
                     await NavigateAndWaitForDomAsync(recentlyAddedUrl, 15000);
-                    currentUrl = _webView.CoreWebView2.Source ?? "";
+                    currentUrl = _browser.CurrentUrl;
                 }
             }
 
@@ -1229,13 +966,13 @@ public class GooglePhotosEngine : IDisposable
                 };
             }
 
-            var currentUrl = _webView.CoreWebView2.Source ?? "";
+            var currentUrl = _browser.CurrentUrl;
             if (IsLoginOrMarketingUrl(currentUrl))
             {
                 if (await TrySilentSessionRefreshCoreAsync(_lastVerifiedEmail, ct))
                 {
                     await NavigateAndWaitForDomAsync(PhotosHomeUrl, 18000);
-                    currentUrl = _webView.CoreWebView2.Source ?? "";
+                    currentUrl = _browser.CurrentUrl;
                 }
             }
 
@@ -1254,20 +991,14 @@ public class GooglePhotosEngine : IDisposable
             await WakeUpVirtualizedGridAsync();
 
             int domAnchorCount = await WaitForPhotoAnchorsAsync(maxWaitSteps: 15, ct);
-            currentUrl = _webView.CoreWebView2.Source ?? "";
+            currentUrl = _browser.CurrentUrl;
             Logger.Debug($"Stránka Google Photos načtena ({currentUrl}), počáteční počet DOM odkazů: {domAnchorCount}.");
 
             if (domAnchorCount == 0)
             {
                 // P1-7: Rozlišit prázdnou knihovnu od selhání načtení DOM
-                var emptyLibraryCheck = await _webView.CoreWebView2.ExecuteScriptAsync(@"
-                    (() => {
-                        const txt = document.body ? (document.body.innerText || '') : '';
-                        const hasShell = document.querySelector('c-wiz') !== null && document.querySelector('[role=""main""]') !== null;
-                        const isExplicitEmpty = /Žádné fotky|Zatím žádné fotky|No photos|Ready to add some photos/i.test(txt);
-                        return hasShell && isExplicitEmpty;
-                    })();
-                ");
+                var emptyEl = await _browser.CallActionAsync("checkEmptyLibrary");
+                var emptyLibraryCheck = (emptyEl.ValueKind == JsonValueKind.True) ? "true" : "false";
 
                 if (emptyLibraryCheck == "true")
                 {
@@ -1430,13 +1161,7 @@ public class GooglePhotosEngine : IDisposable
 
     private async Task WakeUpVirtualizedGridAsync()
     {
-        await _webView.CoreWebView2.ExecuteScriptAsync(@"
-            (() => {
-                window.dispatchEvent(new Event('resize'));
-                window.dispatchEvent(new Event('focus'));
-                document.dispatchEvent(new Event('visibilitychange'));
-            })();
-        ");
+        await _browser.CallActionAsync("wakeGrid");
     }
 
     private async Task<int> WaitForPhotoAnchorsAsync(int maxWaitSteps, CancellationToken ct)
@@ -1447,20 +1172,15 @@ public class GooglePhotosEngine : IDisposable
             ct.ThrowIfCancellationRequested();
             await Task.Delay(600, ct);
 
-            var countJson = await _webView.CoreWebView2.ExecuteScriptAsync(@"
-                (() => {
-                    return document.querySelectorAll('a[href*=""/photo/""], a[href*=""photo/""]').length;
-                })();
-            ");
-
-            if (int.TryParse(countJson, out domAnchorCount) && domAnchorCount > 0)
+            var countEl = await _browser.CallActionAsync("countAnchors");
+            if (countEl.ValueKind == JsonValueKind.Number && countEl.TryGetInt32(out domAnchorCount) && domAnchorCount > 0)
             {
                 break;
             }
 
             if (wait == 4 || wait == 8)
             {
-                await _webView.CoreWebView2.ExecuteScriptAsync("window.scrollBy(0, 120); window.scrollBy(0, -120);");
+                await _browser.CallActionAsync("nudgeScroll");
             }
         }
         return domAnchorCount;
@@ -1468,107 +1188,17 @@ public class GooglePhotosEngine : IDisposable
 
     private async Task<List<(string Key, string Label, string DateHint, bool IsVid)>> ExtractPhotoAnchorsFromDomAsync()
     {
-        var extractScript = @"
-            (() => {
-                const results = [];
-                const seen = new Set();
-
-                function addEntry(hrefOrKey, label, isVid, dateHint) {
-                    let key = '';
-                    const idx = hrefOrKey.indexOf('/photo/');
-                    if (idx >= 0) {
-                        key = hrefOrKey.substring(idx + 7).split(/[?#/]/)[0].trim();
-                    } else if (/^AF1Qip[A-Za-z0-9_-]{20,}$/.test(hrefOrKey)) {
-                        key = hrefOrKey;
-                    }
-                    if (!key || key.length < 15 || seen.has(key)) return;
-                    seen.add(key);
-                    results.push({
-                        key: key,
-                        label: label || '',
-                        isVid: !!isVid,
-                        dateHint: dateHint || ''
-                    });
-                }
-
-                function queryAllDeep(root) {
-                    const anchors = root.querySelectorAll ? Array.from(root.querySelectorAll('a[href*=""photo/""]')) : [];
-                    for (const a of anchors) {
-                        const href = a.getAttribute('href') || a.href || '';
-                        if (href.includes('/album/') && !href.includes('/photo/')) continue;
-
-                        let label = a.getAttribute('aria-label') || '';
-                        if (!label) {
-                            const img = a.querySelector('img[alt], [aria-label]');
-                            if (img) label = img.getAttribute('aria-label') || img.getAttribute('alt') || '';
-                        }
-
-                        let dateHint = '';
-                        let parent = a.parentElement;
-                        for (let depth = 0; depth < 7 && parent; depth++) {
-                            const prev = parent.previousElementSibling;
-                            if (prev) {
-                                const hTxt = (prev.innerText || '').trim().split('\n')[0];
-                                if (hTxt && hTxt.length < 40) {
-                                    dateHint = hTxt;
-                                    break;
-                                }
-                            }
-                            parent = parent.parentElement;
-                        }
-
-                        const isVid = /video|videa|přehrát|play/i.test(label) ||
-                                      a.querySelector('[aria-label*=""Video""], [aria-label*=""video""], [data-is-video=""true""]') !== null;
-
-                        addEntry(href, label, isVid, dateHint);
-                    }
-
-                    const allEls = root.querySelectorAll ? root.querySelectorAll('*') : [];
-                    for (const el of allEls) {
-                        if (el.shadowRoot) {
-                            queryAllDeep(el.shadowRoot);
-                        }
-                    }
-                }
-
-                queryAllDeep(document);
-
-                if (results.length === 0) {
-                    const scripts = Array.from(document.querySelectorAll('script'));
-                    const keyRegex = /""(AF1Qip[A-Za-z0-9_-]{22,80})""/g;
-                    for (const s of scripts) {
-                        const txt = s.textContent || '';
-                        if (!txt.includes('AF1Qip')) continue;
-                        let m;
-                        while ((m = keyRegex.exec(txt)) !== null) {
-                            addEntry(m[1], '', false, '');
-                        }
-                    }
-                }
-
-                return JSON.stringify(results);
-            })();
-        ";
-
         var list = new List<(string Key, string Label, string DateHint, bool IsVid)>();
-        var rawJson = await _webView.CoreWebView2.ExecuteScriptAsync(extractScript);
-        if (!string.IsNullOrWhiteSpace(rawJson) && rawJson != "null")
+        var arr = await _browser.CallActionAsync("extractAnchors");
+        if (arr.ValueKind == JsonValueKind.Array)
         {
-            var innerJson = JsonSerializer.Deserialize<string>(rawJson);
-            if (!string.IsNullOrWhiteSpace(innerJson))
+            foreach (var elem in arr.EnumerateArray())
             {
-                using var doc = JsonDocument.Parse(innerJson);
-                if (doc.RootElement.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var elem in doc.RootElement.EnumerateArray())
-                    {
-                        var key = elem.GetProperty("key").GetString() ?? "";
-                        var label = elem.GetProperty("label").GetString() ?? "";
-                        var dateHint = elem.TryGetProperty("dateHint", out var dh) ? dh.GetString() ?? "" : "";
-                        var isVid = elem.GetProperty("isVid").GetBoolean();
-                        list.Add((key, label, dateHint, isVid));
-                    }
-                }
+                var key = elem.TryGetProperty("key", out var kp) ? kp.GetString() ?? "" : "";
+                var label = elem.TryGetProperty("label", out var lp) ? lp.GetString() ?? "" : "";
+                var dateHint = elem.TryGetProperty("dateHint", out var dh) ? dh.GetString() ?? "" : "";
+                var isVid = elem.TryGetProperty("isVid", out var vp) && vp.GetBoolean();
+                list.Add((key, label, dateHint, isVid));
             }
         }
         return list;
@@ -1576,29 +1206,7 @@ public class GooglePhotosEngine : IDisposable
 
     private async Task ScrollTimelineStepAsync(CancellationToken ct)
     {
-        await _webView.CoreWebView2.ExecuteScriptAsync(@"
-            (() => {
-                window.scrollBy(0, 1200);
-                if (document.scrollingElement) document.scrollingElement.scrollTop += 1200;
-                const all = Array.from(document.querySelectorAll('c-wiz, main, [role=""main""], div'));
-                for (const el of all) {
-                    if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 200) {
-                        const style = window.getComputedStyle(el);
-                        if (style.overflowY === 'auto' || style.overflowY === 'scroll' || el.tagName === 'C-WIZ') {
-                            el.scrollTop += 1200;
-                        }
-                    }
-                }
-            })();
-        ");
-
-        try
-        {
-            await _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
-                @"{""type"":""mouseWheel"",""x"":640,""y"":450,""deltaX"":0,""deltaY"":1200}");
-        }
-        catch { }
-
+        await _browser.CallActionAsync("scrollDown", ct: ct);
         await Task.Delay(1000, ct);
     }
 
@@ -1608,84 +1216,38 @@ public class GooglePhotosEngine : IDisposable
     /// </summary>
     private async Task<bool> VerifyTrueEndOfTimelineAsync(CancellationToken ct)
     {
-        var currentUrl = _webView.CoreWebView2.Source ?? "";
+        var currentUrl = _browser.CurrentUrl;
         if (IsLoginOrMarketingUrl(currentUrl))
             return false;
 
-        const string checkStateJs = @"
-            (() => {
-                const spinners = Array.from(document.querySelectorAll('[role=""progressbar""], [aria-busy=""true""]'))
-                    .filter(el => el.offsetParent !== null && el.getBoundingClientRect().height > 0);
-                const hasActiveSpinner = spinners.length > 0;
-
-                let maxScrollHeight = document.scrollingElement ? document.scrollingElement.scrollHeight : 0;
-                let reachedBottom = true;
-
-                const all = Array.from(document.querySelectorAll('c-wiz, main, [role=""main""], div'));
-                for (const el of all) {
-                    if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 200) {
-                        const style = window.getComputedStyle(el);
-                        if (style.overflowY === 'auto' || style.overflowY === 'scroll' || el.tagName === 'C-WIZ') {
-                            if (el.scrollHeight > maxScrollHeight) {
-                                maxScrollHeight = el.scrollHeight;
-                            }
-                            if (el.scrollTop + el.clientHeight < el.scrollHeight - 120) {
-                                reachedBottom = false;
-                            }
-                        }
-                    }
-                }
-
-                const anchors = document.querySelectorAll('a[href*=""photo/""]');
-                const lastHref = anchors.length > 0 ? (anchors[anchors.length - 1].getAttribute('href') || '') : '';
-
-                return JSON.stringify({
-                    hasActiveSpinner: hasActiveSpinner,
-                    reachedBottom: reachedBottom,
-                    maxScrollHeight: maxScrollHeight,
-                    lastHref: lastHref
-                });
-            })();
-        ";
-
-        var raw1 = await _webView.CoreWebView2.ExecuteScriptAsync(checkStateJs);
-        if (string.IsNullOrWhiteSpace(raw1) || raw1 == "null")
+        var doc1 = await _browser.CallActionAsync("checkEndOfTimelineState", ct: ct);
+        if (doc1.ValueKind != JsonValueKind.Object)
             return false;
 
-        var json1 = JsonSerializer.Deserialize<string>(raw1);
-        if (string.IsNullOrWhiteSpace(json1))
-            return false;
-
-        using var doc1 = JsonDocument.Parse(json1);
-        if (doc1.RootElement.GetProperty("hasActiveSpinner").GetBoolean() ||
-            !doc1.RootElement.GetProperty("reachedBottom").GetBoolean())
+        if ((doc1.TryGetProperty("hasActiveSpinner", out var hs1) && hs1.GetBoolean()) ||
+            !(doc1.TryGetProperty("reachedBottom", out var rb1) && rb1.GetBoolean()))
         {
             return false;
         }
 
-        long height1 = doc1.RootElement.GetProperty("maxScrollHeight").GetInt64();
-        string lastHref1 = doc1.RootElement.GetProperty("lastHref").GetString() ?? "";
+        long height1 = doc1.TryGetProperty("maxScrollHeight", out var mh1) ? mh1.GetInt64() : 0;
+        string lastHref1 = doc1.TryGetProperty("lastHref", out var lh1) ? lh1.GetString() ?? "" : "";
 
         await ScrollTimelineStepAsync(ct);
         await Task.Delay(500, ct);
 
-        var raw2 = await _webView.CoreWebView2.ExecuteScriptAsync(checkStateJs);
-        if (string.IsNullOrWhiteSpace(raw2) || raw2 == "null")
+        var doc2 = await _browser.CallActionAsync("checkEndOfTimelineState", ct: ct);
+        if (doc2.ValueKind != JsonValueKind.Object)
             return false;
 
-        var json2 = JsonSerializer.Deserialize<string>(raw2);
-        if (string.IsNullOrWhiteSpace(json2))
-            return false;
-
-        using var doc2 = JsonDocument.Parse(json2);
-        if (doc2.RootElement.GetProperty("hasActiveSpinner").GetBoolean() ||
-            !doc2.RootElement.GetProperty("reachedBottom").GetBoolean())
+        if ((doc2.TryGetProperty("hasActiveSpinner", out var hs2) && hs2.GetBoolean()) ||
+            !(doc2.TryGetProperty("reachedBottom", out var rb2) && rb2.GetBoolean()))
         {
             return false;
         }
 
-        long height2 = doc2.RootElement.GetProperty("maxScrollHeight").GetInt64();
-        string lastHref2 = doc2.RootElement.GetProperty("lastHref").GetString() ?? "";
+        long height2 = doc2.TryGetProperty("maxScrollHeight", out var mh2) ? mh2.GetInt64() : 0;
+        string lastHref2 = doc2.TryGetProperty("lastHref", out var lh2) ? lh2.GetString() ?? "" : "";
 
         return height2 == height1 && string.Equals(lastHref1, lastHref2, StringComparison.Ordinal);
     }
@@ -1697,8 +1259,8 @@ public class GooglePhotosEngine : IDisposable
         CancellationToken ct = default)
     {
         await _operationLock.WaitAsync(ct);
-        CoreWebView2DownloadOperation? activeDownloadOp = null;
-        string? activeTempPath = null;
+        string? activeDownloadGuid = null;
+        string? activeDownloadRawPath = null;
         try
         {
             await EnsureInitializedAsync();
@@ -1712,92 +1274,109 @@ public class GooglePhotosEngine : IDisposable
                 };
             }
 
+            Directory.CreateDirectory(AppConfig.TempDownloadsFolder);
+
             var tcsDownload = new TaskCompletionSource<DownloadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
             var downloadSync = new object();
             bool downloadStarted = false;
+            string? trackedGuid = null;
+            string trackedOriginalName = string.Empty;
+            string trackedRawPath = string.Empty;
 
-            void OnDownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
+            void OnDownloadWillBegin(CdpDownloadBeginInfo info)
             {
-                string thisTempFilePath;
-                string thisOriginalFileName;
-                CoreWebView2DownloadOperation op;
+                bool shouldCancelExtra = false;
+                bool shouldCancelVideo = false;
+                string origName;
 
                 lock (downloadSync)
                 {
-                    e.Handled = true; // Hide default browser download bar
-
                     // P1-10: Pokud už jedno stahování pro tuto položku běží, všechna další okamžitě zrušíme
                     if (downloadStarted || tcsDownload.Task.IsCompleted)
                     {
-                        e.Cancel = true;
-                        return;
+                        shouldCancelExtra = true;
+                        origName = string.Empty;
                     }
-
-                    downloadStarted = true;
-                    op = e.DownloadOperation;
-                    activeDownloadOp = op;
-
-                    thisOriginalFileName = Path.GetFileName(e.ResultFilePath);
-                    if (string.IsNullOrWhiteSpace(thisOriginalFileName))
+                    else
                     {
-                        var defaultExt = item.IsVideo ? ".mp4" : ".jpg";
-                        thisOriginalFileName = $"{item.MediaKey[..Math.Min(12, item.MediaKey.Length)]}{defaultExt}";
-                    }
+                        downloadStarted = true;
+                        trackedGuid = info.Guid;
+                        activeDownloadGuid = info.Guid;
 
-                    var ext = Path.GetExtension(thisOriginalFileName);
-                    if (!allowVideos && (item.IsVideo || VideoExtensions.Contains(ext)))
-                    {
-                        e.Cancel = true;
-                        tcsDownload.TrySetResult(new DownloadResult
+                        origName = Path.GetFileName(info.SuggestedFilename);
+                        if (string.IsNullOrWhiteSpace(origName))
                         {
-                            Success = false,
-                            SkippedVideo = true,
-                            LocalFileName = thisOriginalFileName
-                        });
-                        return;
-                    }
+                            var defaultExt = item.IsVideo ? ".mp4" : ".jpg";
+                            origName = $"{item.MediaKey[..Math.Min(12, item.MediaKey.Length)]}{defaultExt}";
+                        }
 
-                    thisTempFilePath = Path.Combine(targetFolder, $".{Guid.NewGuid():N}_{thisOriginalFileName}.part");
-                    activeTempPath = thisTempFilePath;
-                    e.ResultFilePath = thisTempFilePath;
+                        var ext = Path.GetExtension(origName);
+                        if (!allowVideos && (item.IsVideo || VideoExtensions.Contains(ext)))
+                        {
+                            shouldCancelVideo = true;
+                        }
+                        else
+                        {
+                            trackedOriginalName = origName;
+                            trackedRawPath = Path.Combine(AppConfig.TempDownloadsFolder, info.Guid);
+                            activeDownloadRawPath = trackedRawPath;
+                        }
+                    }
                 }
 
-                op.StateChanged += (_, _) =>
+                if (shouldCancelExtra)
                 {
-                    try
+                    _ = _browser.CancelDownloadAsync(info.Guid);
+                    return;
+                }
+
+                if (shouldCancelVideo)
+                {
+                    _ = _browser.CancelDownloadAsync(info.Guid);
+                    tcsDownload.TrySetResult(new DownloadResult
                     {
-                        if (op.State == CoreWebView2DownloadState.Completed)
-                        {
-                            tcsDownload.TrySetResult(new DownloadResult
-                            {
-                                Success = true,
-                                LocalFileName = thisOriginalFileName,
-                                FullPath = thisTempFilePath
-                            });
-                        }
-                        else if (op.State == CoreWebView2DownloadState.Interrupted)
-                        {
-                            CleanupTempFile(thisTempFilePath);
-                            tcsDownload.TrySetResult(new DownloadResult
-                            {
-                                Success = false,
-                                ErrorMessage = $"Stahování přerušeno ({op.InterruptReason})"
-                            });
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        CleanupTempFile(thisTempFilePath);
-                        tcsDownload.TrySetResult(new DownloadResult
-                        {
-                            Success = false,
-                            ErrorMessage = ex.Message
-                        });
-                    }
-                };
+                        Success = false,
+                        SkippedVideo = true,
+                        LocalFileName = origName
+                    });
+                }
             }
 
-            _webView.CoreWebView2.DownloadStarting += OnDownloadStarting;
+            void OnDownloadProgress(CdpDownloadProgressInfo info)
+            {
+                string rawPath;
+                string origName;
+                lock (downloadSync)
+                {
+                    if (trackedGuid == null || !string.Equals(trackedGuid, info.Guid, StringComparison.Ordinal))
+                        return;
+                    rawPath = trackedRawPath;
+                    origName = trackedOriginalName;
+                }
+
+                if (string.Equals(info.State, "completed", StringComparison.OrdinalIgnoreCase))
+                {
+                    tcsDownload.TrySetResult(new DownloadResult
+                    {
+                        Success = true,
+                        LocalFileName = origName,
+                        FullPath = rawPath
+                    });
+                }
+                else if (string.Equals(info.State, "canceled", StringComparison.OrdinalIgnoreCase))
+                {
+                    CleanupTempFile(rawPath);
+                    tcsDownload.TrySetResult(new DownloadResult
+                    {
+                        Success = false,
+                        ErrorMessage = "Stahování bylo přerušeno prohlížečem."
+                    });
+                }
+            }
+
+            _browser.DownloadWillBegin += OnDownloadWillBegin;
+            _browser.DownloadProgress += OnDownloadProgress;
+            try { await _browser.SetDownloadTrackingAsync(true); } catch { }
             try
             {
                 Logger.Debug($"Otevírám detail položky pro stažení: {item.PhotoUrl}");
@@ -1813,14 +1392,14 @@ public class GooglePhotosEngine : IDisposable
 
                 await Task.Delay(1500, ct);
 
-                var currentUrl = _webView.CoreWebView2.Source ?? "";
+                var currentUrl = _browser.CurrentUrl;
                 if (IsLoginOrMarketingUrl(currentUrl))
                 {
                     if (await TrySilentSessionRefreshCoreAsync(_lastVerifiedEmail, ct))
                     {
                         await NavigateAndWaitForDomAsync(item.PhotoUrl, 15000);
                         await Task.Delay(1500, ct);
-                        currentUrl = _webView.CoreWebView2.Source ?? "";
+                        currentUrl = _browser.CurrentUrl;
                     }
                 }
 
@@ -1870,6 +1449,7 @@ public class GooglePhotosEngine : IDisposable
 
                     if (!isStarted && !tcsDownload.Task.IsCompleted)
                     {
+                        Logger.Warn($"Diagnostika stahování '{item.MediaKey}': {await CaptureDownloadDiagnosticsAsync()}");
                         return new DownloadResult
                         {
                             Success = false,
@@ -1896,8 +1476,9 @@ public class GooglePhotosEngine : IDisposable
 
                 if (completedTask != tcsDownload.Task)
                 {
-                    try { activeDownloadOp?.Cancel(); } catch { }
-                    CleanupTempFile(activeTempPath);
+                    if (!string.IsNullOrEmpty(activeDownloadGuid))
+                        await _browser.CancelDownloadAsync(activeDownloadGuid);
+                    CleanupTempFile(activeDownloadRawPath);
                     ct.ThrowIfCancellationRequested();
 
                     return new DownloadResult
@@ -1911,16 +1492,16 @@ public class GooglePhotosEngine : IDisposable
                 if (!res.Success || res.SkippedVideo)
                 {
                     CleanupTempFile(res.FullPath);
-                    CleanupTempFile(activeTempPath);
+                    CleanupTempFile(activeDownloadRawPath);
                     return res;
                 }
 
-                // P1-11 & Bod 11: Ověřit, že stažený soubor odpovídá očekávanému typu a při chybě uklidit .part
+                // P1-11 & Bod 11: Ověřit, že stažený soubor odpovídá očekávanému typu a při chybě uklidit dočasný soubor
                 var validation = ExifService.ValidateDownloadedMediaFile(res.FullPath, res.LocalFileName, item.IsVideo);
                 if (!validation.IsValid)
                 {
                     CleanupTempFile(res.FullPath);
-                    CleanupTempFile(activeTempPath);
+                    CleanupTempFile(activeDownloadRawPath);
                     return new DownloadResult
                     {
                         Success = false,
@@ -1928,9 +1509,9 @@ public class GooglePhotosEngine : IDisposable
                     };
                 }
 
-                // Move .part file to final unique filename in targetFolder
+                // Move completed file into targetFolder (bezpečně i přes různé disky)
                 var finalPath = GetUniqueFilePath(targetFolder, res.LocalFileName);
-                File.Move(res.FullPath, finalPath, overwrite: true);
+                MoveFileSafely(res.FullPath, finalPath);
 
                 var takenAt = ExifService.ApplyCaptureTimestampToFile(finalPath, item.EstimatedDate);
                 var fileInfo = new FileInfo(finalPath);
@@ -1949,19 +1530,23 @@ public class GooglePhotosEngine : IDisposable
             }
             finally
             {
-                _webView.CoreWebView2.DownloadStarting -= OnDownloadStarting;
+                try { await _browser.SetDownloadTrackingAsync(false); } catch { }
+                _browser.DownloadWillBegin -= OnDownloadWillBegin;
+                _browser.DownloadProgress -= OnDownloadProgress;
             }
         }
         catch (OperationCanceledException)
         {
-            try { activeDownloadOp?.Cancel(); } catch { }
-            CleanupTempFile(activeTempPath);
+            if (!string.IsNullOrEmpty(activeDownloadGuid))
+                _ = _browser.CancelDownloadAsync(activeDownloadGuid);
+            CleanupTempFile(activeDownloadRawPath);
             throw;
         }
         catch (Exception ex)
         {
-            try { activeDownloadOp?.Cancel(); } catch { }
-            CleanupTempFile(activeTempPath);
+            if (!string.IsNullOrEmpty(activeDownloadGuid))
+                _ = _browser.CancelDownloadAsync(activeDownloadGuid);
+            CleanupTempFile(activeDownloadRawPath);
             return new DownloadResult
             {
                 Success = false,
@@ -2006,14 +1591,14 @@ public class GooglePhotosEngine : IDisposable
 
             await Task.Delay(1500, ct);
 
-            var currentUrl = _webView.CoreWebView2.Source ?? "";
+            var currentUrl = _browser.CurrentUrl;
             if (IsLoginOrMarketingUrl(currentUrl))
             {
                 if (await TrySilentSessionRefreshCoreAsync(_lastVerifiedEmail, ct))
                 {
                     await NavigateAndWaitForDomAsync(targetUrl, 15000);
                     await Task.Delay(1500, ct);
-                    currentUrl = _webView.CoreWebView2.Source ?? "";
+                    currentUrl = _browser.CurrentUrl;
                 }
             }
 
@@ -2046,66 +1631,24 @@ public class GooglePhotosEngine : IDisposable
 
             // P0-4: Ověřit, že je na stránce vykreslen detail správné fotky a kliknout na tlačítko koše v horní liště
             var safeMediaKeyJson = JsonSerializer.Serialize(mediaKey);
-            var clickTrashScript = $@"
-                (() => {{
-                    const expectedKey = {safeMediaKeyJson};
-                    const path = window.location.pathname || '';
-                    if (!path.endsWith('/photo/' + expectedKey) && !path.includes('/photo/' + expectedKey + '/')) {{
-                        return 'ERR_URL_MISMATCH:' + path;
-                    }}
+            var trashClickEl = await _browser.CallActionAsync("clickTrash", new { mediaKey }, ct);
+            var trashClickStatus = trashClickEl.ValueKind == JsonValueKind.String ? trashClickEl.GetString() ?? "" : "";
 
-                    if (document.querySelector('[role=""dialog""], [role=""alertdialog""]')) {{
-                        return 'ERR_DIALOG_ALREADY_OPEN';
-                    }}
-
-                    const hasViewer = document.querySelector('img[src*=""googleusercontent.com""], video, [aria-label*=""Zavřít""], [aria-label*=""Close""]') !== null;
-                    if (!hasViewer) {{
-                        return 'ERR_NO_VIEWER';
-                    }}
-
-                    const selectors = [
-                        'button[aria-label=""Smazat""]',
-                        'button[aria-label=""Přesunout do koše""]',
-                        'button[aria-label=""Delete""]',
-                        'button[aria-label=""Move to trash""]',
-                        'button[aria-label=""Move to bin""]',
-                        'button[aria-label*=""Smazat""]',
-                        'button[aria-label*=""Přesunout do koše""]',
-                        'button[aria-label*=""Delete""]',
-                        'button[aria-label*=""Move to trash""]',
-                        'button[aria-label*=""Move to bin""]',
-                        '[data-delete-origin] button',
-                        'div[role=""button""][aria-label=""Smazat""]',
-                        'div[role=""button""][aria-label=""Delete""]'
-                    ];
-
-                    for (const sel of selectors) {{
-                        const btns = Array.from(document.querySelectorAll(sel))
-                            .filter(b => b.offsetParent !== null &&
-                                         b.getBoundingClientRect().width > 0 &&
-                                         b.getBoundingClientRect().top >= 0 &&
-                                         b.getBoundingClientRect().top < 160 &&
-                                         !b.closest('[role=""dialog""], [role=""alertdialog""]'));
-                        if (btns.length === 1) {{
-                            btns[0].click();
-                            return 'CLICKED';
-                        }}
-                        if (btns.length > 1) {{
-                            btns[btns.length - 1].click();
-                            return 'CLICKED';
-                        }}
-                    }}
-                    return 'ERR_NO_TRASH_BUTTON';
-                }})();
-            ";
-
-            var trashClickRaw = await _webView.CoreWebView2.ExecuteScriptAsync(clickTrashScript);
-            var trashClickStatus = JsonSerializer.Deserialize<string>(trashClickRaw ?? "\"\"") ?? "";
+            if (trashClickStatus == "ERR_NO_TRASH_BUTTON")
+            {
+                // Počkat krátce pro případ, že se horní lišta detailu fotky ještě dokreslovala
+                await Task.Delay(1200, ct);
+                trashClickEl = await _browser.CallActionAsync("clickTrash", new { mediaKey }, ct);
+                trashClickStatus = trashClickEl.ValueKind == JsonValueKind.String ? trashClickEl.GetString() ?? "" : "";
+            }
 
             if (trashClickStatus != "CLICKED")
             {
                 Logger.Error($"Mazání položky '{mediaKey}' zastaveno – nepodařilo se bezpečně kliknout na ikonu koše ({trashClickStatus}).");
-                return trashClicked ? TrashOutcome.Unconfirmed : TrashOutcome.NotAttempted;
+                Logger.Warn($"Diagnostika mazání '{mediaKey}' ({trashClickStatus}): {await CaptureTrashDiagnosticsAsync()}");
+                if (trashClicked)
+                    return TrashOutcome.Unconfirmed;
+                return trashClickStatus == "ERR_NO_TRASH_BUTTON" ? TrashOutcome.NoTrashButton : TrashOutcome.NotAttempted;
             }
 
             trashClicked = true;
@@ -2120,38 +1663,8 @@ public class GooglePhotosEngine : IDisposable
 
             for (int attempt = 0; attempt < 8; attempt++)
             {
-                var confirmScript = $@"
-                    (() => {{
-                        const expectedKey = {safeMediaKeyJson};
-                        const path = window.location.pathname || '';
-                        if (!path.endsWith('/photo/' + expectedKey) && !path.includes('/photo/' + expectedKey + '/')) {{
-                            return 'ERR_URL_CHANGED';
-                        }}
-
-                        const dialogs = Array.from(document.querySelectorAll('[role=""dialog""], [role=""alertdialog""], .VfPpkd-P5QLlc'))
-                            .filter(d => d.offsetParent !== null || d.getBoundingClientRect().width > 0);
-
-                        for (const dlg of dialogs) {{
-                            const buttons = Array.from(dlg.querySelectorAll('button, [role=""button""]'))
-                                .filter(b => b.offsetParent !== null && b.getBoundingClientRect().width > 0);
-                            const confirmBtn = buttons.find(b => {{
-                                const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-                                return /^(Přesunout do koše|Smazat|Move to trash|Move to bin|Delete|Rozumím,\s*pokračovat|Rozumím|Pokračovat|Got it,\s*continue|Got it|Continue)$/i.test(t);
-                            }}) || dlg.querySelector('button[data-mdc-dialog-action=""ok""], button[data-mdc-dialog-action=""accept""]');
-
-                            if (confirmBtn) {{
-                                const btnText = (confirmBtn.innerText || confirmBtn.textContent || confirmBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-                                confirmBtn.click();
-                                const isPolicy = /^(Rozumím|Pokračovat|Got it|Continue)/i.test(btnText);
-                                return isPolicy ? 'CONFIRMED_POLICY' : 'CONFIRMED';
-                            }}
-                        }}
-                        return dialogs.length > 0 ? 'WAITING_WITH_DIALOG' : 'WAITING_NO_DIALOG';
-                    }})();
-                ";
-
-                var confirmRaw = await _webView.CoreWebView2.ExecuteScriptAsync(confirmScript);
-                var confirmStatus = JsonSerializer.Deserialize<string>(confirmRaw ?? "\"\"") ?? "";
+                var confirmEl = await _browser.CallActionAsync("confirmTrash", new { mediaKey }, ct);
+                var confirmStatus = confirmEl.ValueKind == JsonValueKind.String ? confirmEl.GetString() ?? "" : "";
 
                 if (confirmStatus == "CONFIRMED")
                 {
@@ -2201,7 +1714,7 @@ public class GooglePhotosEngine : IDisposable
             {
                 await Task.Delay(500, ct);
 
-                var postUrl = _webView.CoreWebView2.Source ?? "";
+                var postUrl = _browser.CurrentUrl;
                 if (IsLoginOrMarketingUrl(postUrl))
                 {
                     _isKnownLoggedIn = false;
@@ -2210,93 +1723,46 @@ public class GooglePhotosEngine : IDisposable
                     return trashClicked ? TrashOutcome.Unconfirmed : TrashOutcome.NotAttempted;
                 }
 
-                var verifyScript = $@"
-                    (() => {{
-                        const expectedKey = {safeMediaKeyJson};
-                        const path = window.location.pathname || '';
-                        const urlChangedAway = !path.includes(expectedKey);
-
-                        const bodyText = document.body ? (document.body.innerText || '') : '';
-                        const live = Array.from(document.querySelectorAll('[role=""status""], [role=""alert""], [aria-live]'))
-                            .map(el => (el.innerText || el.textContent || '').trim()).join(' | ');
-                        const toastRe = /Přesunut[oaáy]? do koše|přesunut[oaáy]? do koše|Moved to (the )?(trash|bin)/i;
-                        const hasTrashToast = toastRe.test(bodyText) || toastRe.test(live);
-                        const hasErrorToast = /Nelze přesunout do koše|Chyba při mazání|Can't move to trash|Couldn't delete/i.test(bodyText);
-
-                        return JSON.stringify({{
-                            urlChangedAway: urlChangedAway,
-                            hasTrashToast: hasTrashToast,
-                            hasErrorToast: hasErrorToast
-                        }});
-                    }})();
-                ";
-
-                var verifyRaw = await _webView.CoreWebView2.ExecuteScriptAsync(verifyScript);
-                if (!string.IsNullOrWhiteSpace(verifyRaw) && verifyRaw != "null")
+                var verifyEl = await _browser.CallActionAsync("verifyTrash", new { mediaKey }, ct);
+                if (verifyEl.ValueKind == JsonValueKind.Object)
                 {
-                    var verifyJson = JsonSerializer.Deserialize<string>(verifyRaw);
-                    if (!string.IsNullOrWhiteSpace(verifyJson))
+                    bool urlChangedAway = verifyEl.TryGetProperty("urlChangedAway", out var uc) && uc.GetBoolean();
+                    bool hasTrashToast = verifyEl.TryGetProperty("hasTrashToast", out var ht) && ht.GetBoolean();
+                    bool hasErrorToast = verifyEl.TryGetProperty("hasErrorToast", out var he) && he.GetBoolean();
+
+                    if (hasErrorToast)
                     {
-                        using var doc = JsonDocument.Parse(verifyJson);
-                        bool urlChangedAway = doc.RootElement.GetProperty("urlChangedAway").GetBoolean();
-                        bool hasTrashToast = doc.RootElement.GetProperty("hasTrashToast").GetBoolean();
-                        bool hasErrorToast = doc.RootElement.GetProperty("hasErrorToast").GetBoolean();
+                        Logger.Error($"Google Photos ohlásilo chybu při přesouvání položky '{mediaKey}' do koše.");
+                        return trashClicked ? TrashOutcome.Unconfirmed : TrashOutcome.NotAttempted;
+                    }
 
-                        if (hasErrorToast)
-                        {
-                            Logger.Error($"Google Photos ohlásilo chybu při přesouvání položky '{mediaKey}' do koše.");
-                            return trashClicked ? TrashOutcome.Unconfirmed : TrashOutcome.NotAttempted;
-                        }
+                    if (hasTrashToast)
+                    {
+                        Logger.Info($"Položka '{mediaKey}' byla ověřeně přesunuta do koše v Google Photos (potvrzeno hláškou 'Přesunuto do koše').");
+                        return TrashOutcome.Trashed;
+                    }
 
-                        if (hasTrashToast)
-                        {
-                            Logger.Info($"Položka '{mediaKey}' byla ověřeně přesunuta do koše v Google Photos (potvrzeno hláškou 'Přesunuto do koše').");
-                            return TrashOutcome.Trashed;
-                        }
+                    if (urlChangedAway)
+                    {
+                        break;
+                    }
 
-                        if (urlChangedAway)
+                    if (policyDialogConfirmed && !retriedTrashAfterPolicyDialog && verifyAttempt >= 2)
+                    {
+                        retriedTrashAfterPolicyDialog = true;
+                        var retryClickEl = await _browser.CallActionAsync("clickTrash", new { mediaKey }, ct);
+                        var retryClickStatus = retryClickEl.ValueKind == JsonValueKind.String ? retryClickEl.GetString() ?? "" : "";
+                        if (retryClickStatus == "CLICKED")
                         {
-                            // URL se změnila (např. přechod na další fotku), ale toast jsme nezachytili -> přejdeme rovnou na ověření přes opětovné načtení URL
-                            break;
-                        }
-
-                        // Pokud odkliknutí 'Rozumím, pokračovat' pouze zavřelo informační dialog o 30 dnech a fotka zůstala otevřená
-                        // na stejné URL bez přesunu do koše, klikneme na ikonu koše a potvrdíme standardní dialog.
-                        if (policyDialogConfirmed && !retriedTrashAfterPolicyDialog && verifyAttempt >= 2)
-                        {
-                            retriedTrashAfterPolicyDialog = true;
-                            var retryClickRaw = await _webView.CoreWebView2.ExecuteScriptAsync(clickTrashScript);
-                            var retryClickStatus = JsonSerializer.Deserialize<string>(retryClickRaw ?? "\"\"") ?? "";
-                            if (retryClickStatus == "CLICKED")
+                            Logger.Info($"Po odkliknutí informačního dialogu o 30 dnech opakuji kliknutí na koš pro '{mediaKey}'.");
+                            await Task.Delay(600, ct);
+                            for (int subAttempt = 0; subAttempt < 5; subAttempt++)
                             {
-                                Logger.Info($"Po odkliknutí informačního dialogu o 30 dnech opakuji kliknutí na koš pro '{mediaKey}'.");
-                                await Task.Delay(600, ct);
-                                for (int subAttempt = 0; subAttempt < 5; subAttempt++)
-                                {
-                                    var subConfirmRaw = await _webView.CoreWebView2.ExecuteScriptAsync(@"
-                                        (() => {
-                                            const dialogs = Array.from(document.querySelectorAll('[role=""dialog""], [role=""alertdialog""], .VfPpkd-P5QLlc'))
-                                                .filter(d => d.offsetParent !== null || d.getBoundingClientRect().width > 0);
-                                            for (const dlg of dialogs) {
-                                                const buttons = Array.from(dlg.querySelectorAll('button, [role=""button""]'))
-                                                    .filter(b => b.offsetParent !== null && b.getBoundingClientRect().width > 0);
-                                                const confirmBtn = buttons.find(b => {
-                                                    const t = (b.innerText || b.textContent || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-                                                    return /^(Přesunout do koše|Smazat|Move to trash|Move to bin|Delete|Rozumím,\s*pokračovat|Rozumím|Pokračovat|Got it,\s*continue|Got it|Continue)$/i.test(t);
-                                                }) || dlg.querySelector('button[data-mdc-dialog-action=""ok""], button[data-mdc-dialog-action=""accept""]');
-                                                if (confirmBtn) {
-                                                    confirmBtn.click();
-                                                    return 'CONFIRMED';
-                                                }
-                                            }
-                                            return 'WAITING';
-                                        })();
-                                    ");
-                                    var subConfirmStatus = JsonSerializer.Deserialize<string>(subConfirmRaw ?? "\"\"") ?? "";
-                                    if (subConfirmStatus == "CONFIRMED")
-                                        break;
-                                    await Task.Delay(400, ct);
-                                }
+                                var subConfirmEl = await _browser.CallActionAsync("subConfirmTrash", ct: ct);
+                                var subConfirmStatus = subConfirmEl.ValueKind == JsonValueKind.String ? subConfirmEl.GetString() ?? "" : "";
+                                if (subConfirmStatus == "CONFIRMED")
+                                    break;
+                                await Task.Delay(400, ct);
                             }
                         }
                     }
@@ -2307,7 +1773,7 @@ public class GooglePhotosEngine : IDisposable
             if (await NavigateAndWaitForDomAsync(targetUrl, 10000))
             {
                 await Task.Delay(1000, ct);
-                var verifyUrl = _webView.CoreWebView2.Source ?? "";
+                var verifyUrl = _browser.CurrentUrl;
                 if (!IsLoginOrMarketingUrl(verifyUrl) && await IsPhotoInTrashAsync(mediaKey))
                 {
                     Logger.Info($"Položka '{mediaKey}' byla ověřeně přesunuta do koše (detail fotky nabízí obnovení z koše).");
@@ -2347,32 +1813,10 @@ public class GooglePhotosEngine : IDisposable
     /// </summary>
     private async Task<string> CaptureTrashDiagnosticsAsync()
     {
-        const string script = @"
-            (() => {
-                const vis = el => el.offsetParent !== null && el.getBoundingClientRect().width > 0;
-                const clip = (t, n) => (t || '').replace(/\s+/g, ' ').trim().slice(0, n);
-                const live = Array.from(document.querySelectorAll('[role=""status""], [role=""alert""], [aria-live]'))
-                    .map(el => clip(el.innerText || el.textContent, 120)).filter(t => t).slice(0, 6);
-                const dialogs = Array.from(document.querySelectorAll('[role=""dialog""], [role=""alertdialog""]'))
-                    .filter(vis).map(el => clip(el.innerText, 160)).slice(0, 3);
-                const buttons = Array.from(document.querySelectorAll('button, [role=""button""]')).filter(vis)
-                    .map(b => clip((b.getAttribute('aria-label') || '') + (b.innerText ? ' / ' + b.innerText : ''), 50))
-                    .filter(t => t && !t.includes('@')).slice(0, 30);
-                const body = document.body ? document.body.innerText || '' : '';
-                const kos = [];
-                const re = /.{0,40}(koš|trash|bin)\S*.{0,40}/gi;
-                let m;
-                while ((m = re.exec(body)) !== null && kos.length < 5) kos.push(clip(m[0], 90));
-                return JSON.stringify({
-                    url: location.href, title: document.title,
-                    live: live, dialogs: dialogs, buttons: buttons, kosTexts: kos
-                });
-            })();
-        ";
         try
         {
-            var raw = await _webView.CoreWebView2.ExecuteScriptAsync(script);
-            return JsonSerializer.Deserialize<string>(raw ?? "\"\"") ?? "";
+            var el = await _browser.CallActionAsync("captureTrashDiagnostics");
+            return el.ValueKind == JsonValueKind.Object ? el.GetRawText() : "";
         }
         catch (Exception ex)
         {
@@ -2415,32 +1859,23 @@ public class GooglePhotosEngine : IDisposable
     /// </summary>
     private async Task<bool> IsPhotoInTrashAsync(string mediaKey)
     {
-        const string script = @"
-            (() => {
-                const path = window.location.pathname || '';
-                const labels = Array.from(document.querySelectorAll('button, [role=""button""]'))
-                    .filter(b => b.offsetParent !== null && b.getBoundingClientRect().width > 0)
-                    .map(b => ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).replace(/\s+/g, ' ').trim())
-                    .filter(t => t);
-                return JSON.stringify({ inTrashPath: path.includes('/trash'), labels: labels });
-            })();
-        ";
         try
         {
-            var currentUrl = _webView.CoreWebView2.Source ?? "";
+            var currentUrl = _browser.CurrentUrl;
             if (!currentUrl.Contains(mediaKey, StringComparison.Ordinal))
                 return false;
 
-            var raw = await _webView.CoreWebView2.ExecuteScriptAsync(script);
-            var json = JsonSerializer.Deserialize<string>(raw ?? "\"\"");
-            if (string.IsNullOrWhiteSpace(json))
+            var el = await _browser.CallActionAsync("getTrashState");
+            if (el.ValueKind != JsonValueKind.Object)
                 return false;
 
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.GetProperty("inTrashPath").GetBoolean())
+            if (el.TryGetProperty("inTrashPath", out var itp) && itp.GetBoolean())
                 return true;
 
-            foreach (var label in doc.RootElement.GetProperty("labels").EnumerateArray())
+            if (!el.TryGetProperty("labels", out var labelsProp) || labelsProp.ValueKind != JsonValueKind.Array)
+                return false;
+
+            foreach (var label in labelsProp.EnumerateArray())
             {
                 if (IsTrashIndicatorText(label.GetString()))
                     return true;
@@ -2502,44 +1937,14 @@ public class GooglePhotosEngine : IDisposable
 
     private async Task<bool> CheckIfPhotoAlreadyDeletedInDomAsync(string mediaKey)
     {
-        var checkScript = @"
-            (() => {
-                const hasViewerOrDelete = document.querySelector(
-                    'img[src*=""googleusercontent.com""]:not([src*=""/a/""]), ' +
-                    'video, ' +
-                    'button[aria-label*=""Smazat""], ' +
-                    'button[aria-label*=""Přesunout do koše""], ' +
-                    'button[aria-label*=""Delete""], ' +
-                    'button[aria-label*=""Move to trash""]'
-                ) !== null;
-
-                const headings = Array.from(document.querySelectorAll('h1, h2, [role=""heading""], .error-code, p'))
-                    .slice(0, 10)
-                    .map(el => (el.innerText || '').trim())
-                    .join(' | ');
-
-                return JSON.stringify({
-                    url: window.location.href || '',
-                    title: document.title || '',
-                    headings: headings,
-                    hasViewerOrDelete: hasViewerOrDelete
-                });
-            })();
-        ";
-
-        var raw = await _webView.CoreWebView2.ExecuteScriptAsync(checkScript);
-        if (string.IsNullOrWhiteSpace(raw) || raw == "null")
+        var el = await _browser.CallActionAsync("checkPhotoUnavailable");
+        if (el.ValueKind != JsonValueKind.Object)
             return false;
 
-        var inner = JsonSerializer.Deserialize<string>(raw);
-        if (string.IsNullOrWhiteSpace(inner))
-            return false;
-
-        using var doc = JsonDocument.Parse(inner);
-        var url = doc.RootElement.GetProperty("url").GetString();
-        var title = doc.RootElement.GetProperty("title").GetString();
-        var headings = doc.RootElement.GetProperty("headings").GetString();
-        var hasViewer = doc.RootElement.GetProperty("hasViewerOrDelete").GetBoolean();
+        var url = el.TryGetProperty("url", out var up) ? up.GetString() : null;
+        var title = el.TryGetProperty("title", out var tp) ? tp.GetString() : null;
+        var headings = el.TryGetProperty("headings", out var hp) ? hp.GetString() : null;
+        var hasViewer = el.TryGetProperty("hasViewerOrDelete", out var vp) && vp.GetBoolean();
 
         return IsPhotoUnavailablePage(url, mediaKey, title, headings, hasViewer);
     }
@@ -2548,24 +1953,7 @@ public class GooglePhotosEngine : IDisposable
     {
         try
         {
-            await _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent",
-                @"{""type"":""rawKeyDown"",""modifiers"":8,""windowsVirtualKeyCode"":68,""nativeVirtualKeyCode"":68,""key"":""D"",""code"":""KeyD""}");
-            await _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent",
-                @"{""type"":""char"",""modifiers"":8,""windowsVirtualKeyCode"":68,""key"":""D"",""text"":""D"",""unmodifiedText"":""d""}");
-            await Task.Delay(60);
-            await _webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent",
-                @"{""type"":""keyUp"",""modifiers"":8,""windowsVirtualKeyCode"":68,""nativeVirtualKeyCode"":68,""key"":""D"",""code"":""KeyD""}");
-
-            await _webView.CoreWebView2.ExecuteScriptAsync(@"
-                (() => {
-                    const target = document.activeElement || document.body;
-                    for (const type of ['keydown', 'keypress', 'keyup']) {
-                        target.dispatchEvent(new KeyboardEvent(type, {
-                            key: 'D', code: 'KeyD', keyCode: 68, which: 68, shiftKey: true, bubbles: true, cancelable: true
-                        }));
-                    }
-                })();
-            ");
+            await _browser.CallActionAsync("triggerShiftD");
         }
         catch (Exception ex)
         {
@@ -2577,43 +1965,14 @@ public class GooglePhotosEngine : IDisposable
     {
         try
         {
-            var openMenuRaw = await _webView.CoreWebView2.ExecuteScriptAsync(@"
-                (() => {
-                    const moreBtns = Array.from(document.querySelectorAll(
-                        'button[aria-label*=""Další možnosti""], button[aria-label*=""More options""], ' +
-                        'div[role=""button""][aria-label*=""Další možnosti""], div[role=""button""][aria-label*=""More options""]'
-                    )).filter(b => b.offsetParent !== null && b.getBoundingClientRect().width > 0);
-
-                    if (moreBtns.length > 0) {
-                        moreBtns[moreBtns.length - 1].click();
-                        return true;
-                    }
-                    return false;
-                })();
-            ");
-
-            if (openMenuRaw != "true")
+            var openEl = await _browser.CallActionAsync("openMoreMenu");
+            if (openEl.ValueKind != JsonValueKind.True)
                 return false;
 
             await Task.Delay(600);
 
-            var clickDownloadRaw = await _webView.CoreWebView2.ExecuteScriptAsync(@"
-                (() => {
-                    const items = Array.from(document.querySelectorAll('[role=""menuitem""], [role=""option""], li, button, a'))
-                        .filter(el => el.offsetParent !== null && el.getBoundingClientRect().width > 0);
-                    const dl = items.find(el => {
-                        const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-                        return /^(Stáhnout|Download)(\b|\s|Shift)/i.test(txt) || /Stáhnout originál|Download original/i.test(txt);
-                    });
-                    if (dl) {
-                        dl.click();
-                        return true;
-                    }
-                    return false;
-                })();
-            ");
-
-            return clickDownloadRaw == "true";
+            var clickEl = await _browser.CallActionAsync("clickDownloadMenuItem");
+            return clickEl.ValueKind == JsonValueKind.True;
         }
         catch (Exception ex)
         {
@@ -2622,50 +1981,28 @@ public class GooglePhotosEngine : IDisposable
         }
     }
 
+    private async Task<string> CaptureDownloadDiagnosticsAsync()
+    {
+        try
+        {
+            var el = await _browser.CallActionAsync("captureDownloadDiagnostics");
+            return el.ValueKind == JsonValueKind.Object ? el.GetRawText() : "";
+        }
+        catch (Exception ex)
+        {
+            return $"(nelze pořídit: {ex.Message})";
+        }
+    }
+
     private async Task<bool> TriggerDirectGoogleUserContentDownloadAsync(bool isVideo)
     {
         try
         {
-            // P1-11: U videa nejprve hledat skutečný video stream nebo použít parametr '=dv' (nikoliv '=d' na náhledu)
-            var suffix = isVideo ? "=dv" : "=d";
-            var safeSuffix = JsonSerializer.Serialize(suffix);
-            var isVideoJson = isVideo ? "true" : "false";
-
-            var directUrlJson = await _webView.CoreWebView2.ExecuteScriptAsync($@"
-                (() => {{
-                    const wantVideo = {isVideoJson};
-                    if (wantVideo) {{
-                        const vid = document.querySelector('video[src*=""googleusercontent.com""], video source[src*=""googleusercontent.com""]');
-                        if (vid && vid.src) {{
-                            return vid.src;
-                        }}
-                    }}
-
-                    const imgs = Array.from(document.querySelectorAll('img[src*=""googleusercontent.com""]'))
-                        .filter(img => img.src && !img.src.includes('/a/') && !img.src.includes('=s'))
-                        .sort((a, b) => (b.naturalWidth * b.naturalHeight || b.clientWidth * b.clientHeight) - (a.naturalWidth * a.naturalHeight || a.clientWidth * a.clientHeight));
-
-                    if (imgs.length > 0) {{
-                        let baseUrl = imgs[0].src.split('=')[0];
-                        return baseUrl + {safeSuffix};
-                    }}
-                    return '';
-                }})();
-            ");
-
-            var directUrl = JsonSerializer.Deserialize<string>(directUrlJson ?? "\"\"");
+            var el = await _browser.CallActionAsync("getDirectDownloadUrl", new { isVideo });
+            var directUrl = el.ValueKind == JsonValueKind.String ? el.GetString() : null;
             if (!string.IsNullOrWhiteSpace(directUrl) && directUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
-                await _webView.CoreWebView2.ExecuteScriptAsync($@"
-                    (() => {{
-                        const a = document.createElement('a');
-                        a.href = {JsonSerializer.Serialize(directUrl)};
-                        a.download = '';
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
-                    }})();
-                ");
+                await _browser.StartDirectDownloadAsync(directUrl);
                 return true;
             }
 
@@ -2678,39 +2015,9 @@ public class GooglePhotosEngine : IDisposable
         }
     }
 
-    /// <summary>
-    /// P0-4: Naviguje na zadanou adresu a vrací true pouze tehdy, když navigace skončila v časovém limitu a s IsSuccess == true.
-    /// </summary>
     private async Task<bool> NavigateAndWaitForDomAsync(string url, int timeoutMs)
     {
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        void Handler(object? s, CoreWebView2NavigationCompletedEventArgs e)
-        {
-            tcs.TrySetResult(e.IsSuccess);
-        }
-
-        _webView.CoreWebView2.NavigationCompleted += Handler;
-        try
-        {
-            _webView.CoreWebView2.Navigate(url);
-            var completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs));
-            if (completed != tcs.Task)
-            {
-                Logger.Warn($"Navigace na '{url}' překročila časový limit ({timeoutMs} ms).");
-                return false;
-            }
-            return await tcs.Task;
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn($"Navigace na '{url}' selhala: {ex.Message}");
-            return false;
-        }
-        finally
-        {
-            _webView.CoreWebView2.NavigationCompleted -= Handler;
-        }
+        return await _browser.NavigateAndWaitForLoadAsync(url, timeoutMs);
     }
 
     /// <summary>
@@ -2859,11 +2166,25 @@ public class GooglePhotosEngine : IDisposable
         }
     }
 
+    private static void MoveFileSafely(string sourcePath, string destPath)
+    {
+        try
+        {
+            File.Move(sourcePath, destPath, overwrite: true);
+        }
+        catch (IOException)
+        {
+            // Přes různé disky (např. %LocalAppData% na C: -> fotky na D:)
+            File.Copy(sourcePath, destPath, overwrite: true);
+            CleanupTempFile(sourcePath);
+        }
+    }
+
     public void Dispose()
     {
         try
         {
-            _webView.Dispose();
+            _browser.Dispose();
             _hostForm.Dispose();
             _operationLock.Dispose();
         }

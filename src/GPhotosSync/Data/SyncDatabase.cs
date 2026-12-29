@@ -19,7 +19,8 @@ public enum SkipReason
     VideoDisabled = 3,
     FolderUnlinked = 4,
     DeleteUnconfirmed = 5,
-    RestoreRequested = 6
+    RestoreRequested = 6,
+    TrashUnavailable = 7
 }
 
 public class SyncItemRecord

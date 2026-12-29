@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.Win32;
 
@@ -73,6 +74,180 @@ public static class Program
         }
     }
 
+    public static bool CommandLineUsesProfileDirectory(string? commandLine, string profileDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine) || string.IsNullOrWhiteSpace(profileDirectory))
+            return false;
+
+        string targetNorm;
+        try
+        {
+            targetNorm = Path.GetFullPath(profileDirectory.Trim().Trim('"'))
+                .Replace('/', '\\')
+                .TrimEnd('\\');
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(targetNorm))
+            return false;
+
+        const string flag = "--user-data-dir=";
+        int searchFrom = 0;
+        while (searchFrom < commandLine.Length)
+        {
+            int idx = commandLine.IndexOf(flag, searchFrom, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+                return false;
+
+            // Ensure flag starts at beginning or after whitespace/quote
+            if (idx > 0 && !char.IsWhiteSpace(commandLine[idx - 1]) && commandLine[idx - 1] != '"')
+            {
+                searchFrom = idx + flag.Length;
+                continue;
+            }
+
+            int valueStart = idx + flag.Length;
+            if (valueStart >= commandLine.Length)
+                return false;
+
+            string rawValue;
+            if (commandLine[valueStart] == '"')
+            {
+                int quoteEnd = commandLine.IndexOf('"', valueStart + 1);
+                rawValue = quoteEnd > valueStart
+                    ? commandLine.Substring(valueStart + 1, quoteEnd - valueStart - 1)
+                    : commandLine.Substring(valueStart + 1);
+                searchFrom = quoteEnd > valueStart ? quoteEnd + 1 : commandLine.Length;
+            }
+            else
+            {
+                int wsIdx = valueStart;
+                while (wsIdx < commandLine.Length && !char.IsWhiteSpace(commandLine[wsIdx]))
+                    wsIdx++;
+                rawValue = commandLine.Substring(valueStart, wsIdx - valueStart);
+                searchFrom = wsIdx;
+            }
+
+            try
+            {
+                var candidateNorm = Path.GetFullPath(rawValue.Trim())
+                    .Replace('/', '\\')
+                    .TrimEnd('\\');
+                if (string.Equals(candidateNorm, targetNorm, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            catch
+            {
+            }
+        }
+
+        return false;
+    }
+
+    private static void CleanupOrphanedEdgeProfileProcesses(string edgeProfileDir)
+    {
+        bool killedAny = false;
+        Process[] procs;
+        try
+        {
+            procs = Process.GetProcessesByName("msedge");
+        }
+        catch
+        {
+            return;
+        }
+
+        foreach (var proc in procs)
+        {
+            try
+            {
+                var cmdLine = TryGetProcessCommandLine(proc.Id);
+                if (!CommandLineUsesProfileDirectory(cmdLine, edgeProfileDir))
+                    continue;
+
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(3000);
+                    killedAny = true;
+                }
+                catch { }
+            }
+            catch { }
+            finally
+            {
+                proc.Dispose();
+            }
+        }
+
+        if (killedAny)
+            Thread.Sleep(400);
+    }
+
+    private static string? TryGetProcessCommandLine(int processId)
+    {
+        IntPtr hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (hProcess == IntPtr.Zero)
+            return null;
+
+        IntPtr buffer = IntPtr.Zero;
+        try
+        {
+            int status = NtQueryInformationProcess(hProcess, ProcessCommandLineInformation, IntPtr.Zero, 0, out int returnLength);
+            if (returnLength <= 0 || returnLength > 1024 * 1024)
+                return null;
+
+            buffer = Marshal.AllocHGlobal(returnLength);
+            status = NtQueryInformationProcess(hProcess, ProcessCommandLineInformation, buffer, returnLength, out _);
+            if (status != 0)
+                return null;
+
+            var uni = Marshal.PtrToStructure<UNICODE_STRING>(buffer);
+            if (uni.Buffer == IntPtr.Zero || uni.Length == 0)
+                return null;
+
+            return Marshal.PtrToStringUni(uni.Buffer, uni.Length / 2);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero)
+                Marshal.FreeHGlobal(buffer);
+            CloseHandle(hProcess);
+        }
+    }
+
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const int ProcessCommandLineInformation = 60;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UNICODE_STRING
+    {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        IntPtr processHandle,
+        int processInformationClass,
+        IntPtr processInformation,
+        int processInformationLength,
+        out int returnLength);
+
     private static void RunSilentUpdate(string installDir)
     {
         try
@@ -96,6 +271,13 @@ public static class Program
                 }
                 Thread.Sleep(400);
             }
+
+            // Clean up any orphaned msedge.exe processes still holding our EdgeProfile lock
+            var edgeProfileDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "GPhotosSync",
+                "EdgeProfile");
+            CleanupOrphanedEdgeProfileProcesses(edgeProfileDir);
 
             Directory.CreateDirectory(installDir);
 

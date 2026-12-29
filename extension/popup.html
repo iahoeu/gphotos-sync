@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8" />
+  <title>Google Photos Sync Bridge</title>
+  <style>
+    body {
+      font-family: "Segoe UI", system-ui, sans-serif;
+      width: 260px;
+      margin: 0;
+      padding: 14px;
+      color: #1f2937;
+    }
+    h1 {
+      font-size: 14px;
+      margin: 0 0 10px 0;
+    }
+    .row {
+      font-size: 13px;
+      margin-bottom: 6px;
+    }
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 6px;
+      background: #9ca3af;
+    }
+    .dot.ok {
+      background: #16a34a;
+    }
+    button {
+      margin-top: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <h1>Google Photos Sync Bridge</h1>
+  <div class="row"><span id="dot" class="dot"></span><span id="status">Načítám…</span></div>
+  <div class="row" id="lastAction" style="color:#6b7280;font-size:11px;"></div>
+  <button id="reconnect">Znovu připojit</button>
+  <script src="popup.js"></script>
+</body>
+</html>

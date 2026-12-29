@@ -1308,16 +1308,74 @@ public class AuditLogicTests : IDisposable
         Assert.Equal(expected, GooglePhotosEngine.StripUrlQuery(url));
     }
 
-    [Theory]
-    [InlineData(
-        "\"Microsoft Edge\";v=\"158\", \"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\", \"Microsoft Edge WebView2\";v=\"158\"",
-        "\"Microsoft Edge\";v=\"158\", \"Chromium\";v=\"158\", \"Not.A/Brand\";v=\"24\"")]
-    [InlineData(
-        "\"Microsoft Edge\";v=\"158.0.4370.33\", \"Microsoft Edge WebView2\";v=\"158.0.4370.33\", \"Chromium\";v=\"158.0.8127.37\"",
-        "\"Microsoft Edge\";v=\"158.0.4370.33\", \"Chromium\";v=\"158.0.8127.37\"")]
-    [InlineData("\"Microsoft Edge\";v=\"158\", \"Chromium\";v=\"158\"", "\"Microsoft Edge\";v=\"158\", \"Chromium\";v=\"158\"")]
-    public void StripWebView2Brand_RemovesOnlyWebView2Brand(string header, string expected)
+    [Fact]
+    public void EnsureEdgeDownloadPopupDisabled_CreatesAndPreservesPreferences()
     {
-        Assert.Equal(expected, GooglePhotosEngine.StripWebView2Brand(header));
+        var profileDir = Path.Combine(_tempRoot, "edge_prefs_test");
+        var defaultDir = Path.Combine(profileDir, "Default");
+        Directory.CreateDirectory(defaultDir);
+        var prefsPath = Path.Combine(defaultDir, "Preferences");
+
+        File.WriteAllText(prefsPath, """{"browser":{"window_placement":{"left":10}},"custom_key":"keep"}""");
+
+        EdgeCdpBrowser.EnsureEdgeDownloadPopupDisabled(profileDir);
+
+        using var doc = JsonDocument.Parse(File.ReadAllText(prefsPath));
+        Assert.Equal("keep", doc.RootElement.GetProperty("custom_key").GetString());
+        Assert.Equal(10, doc.RootElement.GetProperty("browser").GetProperty("window_placement").GetProperty("left").GetInt32());
+        Assert.False(doc.RootElement.GetProperty("browser").GetProperty("show_hub_popup_on_download_start").GetBoolean());
+    }
+
+    [Fact]
+    public void ShouldSkipMissingTrashButton_SkipsAfterThreeConsecutiveAttemptsAndResets()
+    {
+        var attempts = new Dictionary<string, int>(StringComparer.Ordinal);
+        const string key = "AF1QipCollage_0001";
+
+        Assert.False(SyncEngine.ShouldSkipMissingTrashButton(attempts, key, TrashOutcome.NoTrashButton));
+        Assert.Equal(1, attempts[key]);
+        Assert.False(SyncEngine.ShouldSkipMissingTrashButton(attempts, key, TrashOutcome.NoTrashButton));
+        Assert.Equal(2, attempts[key]);
+        Assert.True(SyncEngine.ShouldSkipMissingTrashButton(attempts, key, TrashOutcome.NoTrashButton));
+        Assert.DoesNotContain(key, attempts.Keys);
+
+        // Přechodná jiná chyba nebo úspěch počitadlo vynuluje
+        Assert.False(SyncEngine.ShouldSkipMissingTrashButton(attempts, key, TrashOutcome.NoTrashButton));
+        Assert.False(SyncEngine.ShouldSkipMissingTrashButton(attempts, key, TrashOutcome.NotAttempted));
+        Assert.DoesNotContain(key, attempts.Keys);
+        Assert.False(SyncEngine.ShouldSkipMissingTrashButton(attempts, key, TrashOutcome.NoTrashButton));
+        Assert.Equal(1, attempts[key]);
+    }
+
+    [Fact]
+    public void TrashUnavailableItem_IsNotQueuedForDeletionOrReappeared()
+    {
+        var (cfg, db, _) = CreateTwoWaySetup("TrashUnavailable");
+        var rec = Record("AF1QipNoTrash_000000", "kolaz.jpg", 4, Sha(new byte[] { 1, 2, 3, 4 }));
+        db.UpsertItem(rec);
+        db.UpdateStatus(rec.MediaKey, SyncItemStatus.SkippedInitial, SkipReason.TrashUnavailable);
+
+        SyncEngine.DetectMissingLocalFilesForTwoWayDelete(cfg, db);
+        Assert.Empty(db.GetItemsByStatus(SyncItemStatus.PendingRemoteDelete));
+
+        var saved = db.GetByMediaKey(rec.MediaKey)!;
+        saved.UpdatedAt = DateTime.UtcNow.AddHours(-1);
+        Assert.False(SyncEngine.IsReappearedAfterRemoteDelete(saved, DateTime.UtcNow));
+    }
+
+    [Theory]
+    [InlineData(@"""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"" --user-data-dir=""C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile"" --remote-debugging-port=9222", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", true)]
+    [InlineData(@"msedge.exe --user-data-dir=C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile\ --type=renderer", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", true)]
+    [InlineData(@"msedge.exe --user-data-dir=""C:/Users/Zdena/AppData/Local/GPhotosSync/EdgeProfile"" about:blank", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", true)]
+    [InlineData(@"msedge.exe --user-data-dir=""C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile2""", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", false)]
+    [InlineData(@"msedge.exe --user-data-dir=""C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile\Default""", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", false)]
+    [InlineData(@"msedge.exe --user-data-dir=""C:\Users\Zdena\AppData\Local\GPhotosTest_Edge_Normal""", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", false)]
+    [InlineData(@"msedge.exe --user-data-dir=""C:\Users\Zdena\AppData\Local\Microsoft\Edge\User Data""", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", false)]
+    [InlineData(@"""C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"" https://photos.google.com", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", false)]
+    [InlineData(@"msedge.exe --something-user-data-dir=""C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile""", @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", false)]
+    [InlineData(null, @"C:\Users\Zdena\AppData\Local\GPhotosSync\EdgeProfile", false)]
+    public void CommandLineUsesProfileDirectory_MatchesOnlyExactProfile(string? commandLine, string profileDir, bool expected)
+    {
+        Assert.Equal(expected, GPhotosSync.Installer.Program.CommandLineUsesProfileDirectory(commandLine, profileDir));
     }
 }

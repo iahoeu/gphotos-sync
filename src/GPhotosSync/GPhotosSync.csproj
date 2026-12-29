@@ -12,7 +12,7 @@
     <AssemblyName>GPhotosSync</AssemblyName>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <RootNamespace>GPhotosSync</RootNamespace>
-    <Version>1.0.17</Version>
+    <Version>1.0.22</Version>
     <Product>Google Photos Sync pro Windows</Product>
     <Company>GPhotosSync</Company>
     <Description>AutomatickĂˇ obousmÄ›rnĂˇ synchronizace fotek a videĂ­ z Google Photos do sloĹľky ve Windows</Description>
@@ -23,8 +23,11 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.10" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\extension\**\*" Link="extension\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

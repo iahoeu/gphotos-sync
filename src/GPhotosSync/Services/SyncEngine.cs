@@ -18,6 +18,7 @@ public class SyncStatusEventArgs : EventArgs
 public class SyncEngine : IDisposable
 {
     private const int MaxDownloadsPerCycle = 25;
+    public const int MaxNoTrashButtonAttempts = 3;
     private const int PeriodicFullScanIntervalDays = 7;
     private const int IdleSecondsRequiredForFullScan = 600; // 10 minut nečinnosti PC
 
@@ -41,6 +42,7 @@ public class SyncEngine : IDisposable
     private bool _isDeletePausedDueToUnverifiedAccount;
     private bool _scanDepthLimitNotified;
     private string? _unverifiedAccountReason;
+    private readonly Dictionary<string, int> _noTrashButtonAttempts = new(StringComparer.Ordinal);
     private CancellationTokenSource? _currentSyncCts;
     private Task _activeOperationTask = Task.CompletedTask;
 
@@ -554,6 +556,7 @@ public class SyncEngine : IDisposable
         int trashedCount = 0;
         int failedCount = 0;
         int unconfirmedCount = 0;
+        int noTrashSkippedCount = 0;
 
         foreach (var item in pendingDeletes)
         {
@@ -601,6 +604,7 @@ public class SyncEngine : IDisposable
             }
 
             var outcome = await _photosEngine.MoveToTrashAsync(item.MediaKey, item.PhotoUrl, ct);
+            bool skipNoTrash = ShouldSkipMissingTrashButton(_noTrashButtonAttempts, item.MediaKey, outcome, MaxNoTrashButtonAttempts);
             if (outcome == TrashOutcome.Trashed)
             {
                 _db.UpdateStatus(item.MediaKey, SyncItemStatus.DeletedLocalAndRemote);
@@ -613,10 +617,33 @@ public class SyncEngine : IDisposable
                 unconfirmedCount++;
                 failedCount++;
             }
+            else if (outcome == TrashOutcome.NoTrashButton)
+            {
+                if (skipNoTrash)
+                {
+                    _db.UpdateStatus(item.MediaKey, SyncItemStatus.SkippedInitial, SkipReason.TrashUnavailable);
+                    noTrashSkippedCount++;
+                    Logger.Warn($"Položka '{item.MediaKey}' byla automaticky přeskočena – ani po {MaxNoTrashButtonAttempts} pokusech nenabízí Google Photos tlačítko koše.");
+                }
+                else
+                {
+                    int attempt = _noTrashButtonAttempts.GetValueOrDefault(item.MediaKey, 0);
+                    Logger.Warn($"Položka '{item.MediaKey}' nemá tlačítko koše (pokus {attempt}/{MaxNoTrashButtonAttempts}). Zkusím znovu v dalším cyklu.");
+                    failedCount++;
+                }
+            }
             else
             {
                 failedCount++;
             }
+        }
+
+        if (noTrashSkippedCount > 0)
+        {
+            ShowNotification?.Invoke(
+                "Mazání položek bez koše přeskočeno",
+                $"U {noTrashSkippedCount} položek (např. koláže) nenabízí Google Photos tlačítko Smazat. Byly přeskočeny, aby se nehlásila chyba.",
+                ToolTipIcon.Info);
         }
 
         if (unconfirmedCount > 0)
@@ -920,6 +947,30 @@ public class SyncEngine : IDisposable
     /// (stránka může ještě chvíli zobrazovat starý stav). Položky s nepotvrzeným smazáním (DeleteUnconfirmed)
     /// z knihovny pravděpodobně vůbec nezmizely, proto se jako „obnovené z koše“ nevyhodnocují.
     /// </summary>
+    public static bool ShouldSkipMissingTrashButton(
+        IDictionary<string, int> attempts,
+        string mediaKey,
+        TrashOutcome outcome,
+        int maxAttempts = MaxNoTrashButtonAttempts)
+    {
+        if (outcome != TrashOutcome.NoTrashButton)
+        {
+            attempts.Remove(mediaKey);
+            return false;
+        }
+
+        int threshold = Math.Max(1, maxAttempts);
+        int next = attempts.TryGetValue(mediaKey, out var current) ? current + 1 : 1;
+        if (next >= threshold)
+        {
+            attempts.Remove(mediaKey);
+            return true;
+        }
+
+        attempts[mediaKey] = next;
+        return false;
+    }
+
     public static bool IsReappearedAfterRemoteDelete(SyncItemRecord record, DateTime now)
     {
         bool wasRemoteDeleted = record.Status == SyncItemStatus.DeletedLocalAndRemote;

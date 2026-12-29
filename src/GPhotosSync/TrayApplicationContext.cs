@@ -215,7 +215,9 @@ public class TrayApplicationContext : ApplicationContext
 
     private async Task StartupFlowAsync()
     {
-        Logger.Info("Aplikace Google Photos Sync byla spuštěna.");
+        var ver = UpdateService.GetCurrentVersion();
+        var verStr = $"{ver.Major}.{ver.Minor}.{Math.Max(0, ver.Build)}";
+        Logger.Info($"Aplikace Google Photos Sync v{verStr} byla spuštěna.");
 
         // Bod 3 & 12: Pokud config.json chybí nebo je poškozený při existující DB, nabídnout obnovu z config.json.bak nebo otevřít Nastavení
         if (_config.HasConfigLoadError)
